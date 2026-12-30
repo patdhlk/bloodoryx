@@ -28,7 +28,7 @@ fn Bell.new() -> Bell {
 }
 
 /// Where a bell's socket goes when the path of the service's directory is too long for one.
-const SHORT_ROOT: str = "/tmp"
+priv const SHORT_ROOT: str = "/tmp"
 /// The longest name of a bell: the prefix and the 20 digits of the largest `u64`.
 priv const BELL_NAME_MAX: u64 = 35
 
@@ -36,10 +36,27 @@ priv const BELL_NAME_MAX: u64 = 35
 /// `UNIX_PATH_MAX` bytes: 107 on Linux and 103 on macOS.
 fn root_too_long(root: str) -> bool { root.len() + 1 + BELL_NAME_MAX > std.os.UNIX_PATH_MAX }
 
-/// The id of a new bell. It's odd if the socket is in [[SHORT_ROOT]], so everyone who reads the
-/// id finds the socket, and it's never 0.
-priv fn bell_id(root: str, hash: u64) -> u64 {
-    std.num.max(hash / 2, 1) * 2 + if root_too_long(root) { 1 } else { 0 }
+/// Tells the bells of different directories apart in [[SHORT_ROOT]].
+priv fn root_tag(root: str) -> u64 { std.hash.xxh64(root, 0) / TAG_UNIT }
+/// A tag is the upper 16 bits of an id.
+priv const TAG_UNIT: u64 = 0x1_0000_0000_0000
+
+/// The id of a new bell, never 0. It's odd if the socket is in [[SHORT_ROOT]], so everyone who
+/// reads the id finds the socket. Such an id also has the tag of `root`.
+fn bell_id(root: str, hash: u64) -> u64 {
+    if root_too_long(root) { return root_tag(root) * TAG_UNIT + hash % (TAG_UNIT / 2) * 2 + 1 }
+    std.num.max(hash / 2, 1) * 2
+}
+
+/// The directory with the bells of services in `root`.
+fn bell_dir(root: str) -> str { if root_too_long(root) { SHORT_ROOT } else { root.clone() } }
+
+/// Whether a file in `bell_dir(root)` is a bell of a service in `root`.
+fn is_bell_of(root: str, file: str) -> bool {
+    let prefix = "bloodoryx_bell_"
+    if !file.starts_with(prefix) { return false }
+    let id = std.num.parse_u64(file[prefix.len()..file.len()]) ?? 0
+    if root_too_long(root) { id % 2 == 1 && id / TAG_UNIT == root_tag(root) } else { id != 0 && id % 2 == 0 }
 }
 
 /// Socket paths must be short, so they have a number instead of a service name.

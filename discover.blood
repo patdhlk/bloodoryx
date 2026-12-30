@@ -85,10 +85,11 @@ pub fn clean(root: str) -> u64 needs { std.sys.Fs, std.sys.Unix } fails { Error 
         if exists && delete_unused(root, base)? { n += 1 }
     }
     // Bells of processes that died.
-    let bells = if root_too_long(root) { SHORT_ROOT } else { root }
+    let bells = bell_dir(root)
     let sockets = std.sys.Fs.list(bells) catch { e => fail io(e) }
     for f in sockets {
-        if !f.name.starts_with("bloodoryx_bell_") { continue }
+        // Connecting wakes the bell's owner, so leave those of other directories alone.
+        if !is_bell_of(root, f.name) { continue }
         let path = std.path.join(bells, f.name)
         match move (try std.sys.Unix.connect(path)) {
             .Ok(fd) => std.sys.Fs.close_quiet(move fd),

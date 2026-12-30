@@ -169,3 +169,26 @@ test "a wait notices what already rang, even if its timeout has passed" {
         assert door.next() is .Some
     }? }
 }
+
+test "clean removes dead sockets in /tmp, and leaves other directories asleep" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-sweep") { top =>
+        let root = std.path.join(top, "a".repeat(120))
+        let other = std.path.join(top, "b".repeat(120))
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(other)?
+        let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Listener.close(move door)
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        assert !door.watch(mut set)?
+        let _ = clean(other)?
+        assert !set.wait(.Some(std.time.millis(0)))?
+        // A process that dies leaves its socket behind.
+        let dead = bell_path(other, bell_id(other, std.hash.xxh64(other, 0)))
+        std.sys.Fs.close_quiet(move (std.sys.Unix.listen(dead, 1)?))
+        let _ = clean(root)?
+        assert std.sys.Fs.exists(dead)?
+        let _ = clean(other)?
+        assert !std.sys.Fs.exists(dead)?
+    }? }
+}
