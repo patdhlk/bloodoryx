@@ -1,7 +1,8 @@
 /// Demo programs. Each one runs in its own process; see the README.
 namespace bloodoryx.demo
 
-priv const ROOT: str = "/dev/shm"
+/// macOS has no `/dev/shm`.
+priv const ROOT: str = match std.os.target() { .MacOs => "/tmp", _ => "/dev/shm" }
 priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
 
 priv fn topic(name: str, bytes: u64) -> bloodoryx.Topic needs { std.sys.Fs } fails { bloodoryx.Error } {

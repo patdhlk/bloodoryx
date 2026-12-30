@@ -66,11 +66,13 @@ test "a port works with its own wait, with a set, and after the set" {
         defer Notifier.close(move n)
         let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
         defer Listener.close(move door)
+        let sets: Vec<u64> = []
         for _ in 0..20u64 {
             assert door.wait(.Some(std.time.millis(1)))? == .None
             let set = WaitSet.new()
             defer WaitSet.close(move set)
             assert !door.watch(mut set)?
+            sets.push(set.bell.id)
             assert n.notify(1)? == 1
             assert set.wait(.None)?
             assert door.next() is .Some
@@ -79,8 +81,8 @@ test "a port works with its own wait, with a set, and after the set" {
         // The last set is closed while the port still points at it.
         assert n.notify(2)? == 1
         assert door.wait(.None)? == .Some(Event { id: 2, times: 1 })
-        let left = std.sys.Fs.list(root)?.filter { f => f.name.starts_with("bloodoryx_bell_") }
-        assert left.len() == 1
+        assert std.sys.Fs.exists(bell_path(root, door.bell.id))?
+        for id in sets { assert !std.sys.Fs.exists(bell_path(root, id))? }
     }? }
 }
 
@@ -120,5 +122,35 @@ test "a wait that would never end is refused, and so are ports from another dire
         defer Listener.close(move y)
         assert !x.watch(mut set)?
         assert (try y.watch(mut set)) is .Err(e) && e == .OtherRoot
+    }? }
+}
+
+/// Sleeps with a set and with a port of its own, and answers the paths of both sockets.
+priv fn sleep_in(root: str) -> (str, str) needs { std.sys.Host } fails { Error, std.sys.IoError } {
+    let n = Notifier.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+    defer Notifier.close(move n)
+    let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+    defer Listener.close(move door)
+    let set = WaitSet.new()
+    defer WaitSet.close(move set)
+    assert !door.watch(mut set)?
+    assert n.notify(1)? == 1
+    assert set.wait(.None)?
+    assert door.next() == .Some(Event { id: 1, times: 1 })
+    assert door.wait(.Some(std.time.millis(1)))? == .None
+    let own = bell_path(root, door.bell.id)
+    let shared = bell_path(root, set.bell.id)
+    assert std.sys.Fs.exists(own)? && std.sys.Fs.exists(shared)?
+    (own, shared)
+}
+
+test "waiting works in a directory whose path is too long for a socket" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-long") { top =>
+        let root = std.path.join(top, "d".repeat(120))
+        std.sys.Fs.make_dir_all(root)?
+        assert root_too_long(root) && !root_too_long("/dev/shm")
+        let (own, shared) = sleep_in(root)?
+        assert own.starts_with("/tmp/") && shared.starts_with("/tmp/")
+        assert !std.sys.Fs.exists(own)? && !std.sys.Fs.exists(shared)?
     }? }
 }

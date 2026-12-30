@@ -6,7 +6,7 @@
 namespace bloodoryx
 
 priv const MAGIC: u64 = 0x31_78_79_72_6f_64_6c_62
-priv const VERSION: u64 = 3
+priv const VERSION: u64 = 4
 
 // Layout, in bytes.
 priv const VERSION_AT: u64 = 8

@@ -2,7 +2,7 @@
 
 Shared-memory messaging between processes, zero-copy if you want it, written in [Blood](https://github.com/anomalyco/blood). It reimplements the ideas of [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2). It isn't a binding: there is no C, no FFI and no `std.Unsafe`.
 
-**Status: prototype.** It can't talk to iceoryx2 processes, because its shared memory layout is its own. Tested with Blood 0.0.26 on Linux x86-64.
+**Status: prototype.** It can't talk to iceoryx2 processes, because its shared memory layout is its own. Tested with Blood 0.0.28 on Linux x86-64 and macOS arm64.
 
 | Service | Ports | For |
 |---|---|---|
@@ -13,6 +13,8 @@ Shared-memory messaging between processes, zero-copy if you want it, written in 
 A `WaitSet` sleeps on any number of these ports and timers at once.
 
 ## Use
+
+The first argument is the directory for the shared memory. Use `/dev/shm` on Linux and, for example, `/tmp` on macOS.
 
 ```rust
 @derive(Eq, Show, bind.Pack)
@@ -85,7 +87,7 @@ blood build bloodoryx.demo.main -o bx
 
 - **Registry:** each service has a small segment with its settings and ports. Ports change it under a file lock; sending and receiving only read it.
 - **Samples:** a publisher owns a segment with its payload chunks and two queues for each subscriber, one for sent chunks and one for returned chunks. The queues need only acquire loads and release stores.
-- **Sleeping:** a receiver writes a ticket to the registry, looks at its queues once more, and waits on a Unix socket. A sender reads the ticket after it stored its data, and writes one byte if there is one. A receiver that is awake costs no system call. All ports in a `WaitSet` share one socket.
+- **Sleeping:** a receiver writes a ticket to the registry, looks at its queues once more, and waits on a Unix socket. A sender reads the ticket after it stored its data, and writes one byte if there is one. A receiver that is awake costs no system call. All ports in a `WaitSet` share one socket. The sockets are in the service's directory, or in `/tmp` if its path is too long for a socket.
 - **Events:** each notifier has counters that only it writes. A listener compares them with what it last saw, so events can't overflow.
 - **Requests:** two topics, one in each direction, with a header in front of each payload.
 - **Crashes:** each port holds a file lock that the kernel drops when the process dies. The next port to connect, or `discover`, removes the dead one, and publishers then take back its chunks.

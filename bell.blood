@@ -27,8 +27,25 @@ fn Bell.new() -> Bell {
     Bell { id: 0, root: "", fds: Vec.new_linear<std.os.Fd>(), ids: [], next_id: 0, pollers: [], events: [] }
 }
 
-/// Socket paths can have only about 100 bytes, so they have a number instead of a service name.
-fn bell_path(root: str, id: u64) -> str { std.path.join(root, "bloodoryx_bell_$id") }
+/// Where a bell's socket goes when the path of the service's directory is too long for one.
+const SHORT_ROOT: str = "/tmp"
+/// The longest name of a bell: the prefix and the 20 digits of the largest `u64`.
+priv const BELL_NAME_MAX: u64 = 35
+
+/// Whether bells of services in `root` have to be in [[SHORT_ROOT]]. A socket path can have only
+/// `UNIX_PATH_MAX` bytes: 107 on Linux and 103 on macOS.
+fn root_too_long(root: str) -> bool { root.len() + 1 + BELL_NAME_MAX > std.os.UNIX_PATH_MAX }
+
+/// The id of a new bell. It's odd if the socket is in [[SHORT_ROOT]], so everyone who reads the
+/// id finds the socket, and it's never 0.
+priv fn bell_id(root: str, hash: u64) -> u64 {
+    std.num.max(hash / 2, 1) * 2 + if root_too_long(root) { 1 } else { 0 }
+}
+
+/// Socket paths must be short, so they have a number instead of a service name.
+fn bell_path(root: str, id: u64) -> str {
+    std.path.join(if id % 2 == 1 { SHORT_ROOT } else { root }, "bloodoryx_bell_$id")
+}
 
 /// Makes [[Bell.sleep]] possible, even if there is no port to be woken by.
 fn Bell.prepare(mut b: Bell) needs { std.sys.Poll } fails { std.sys.IoError } {
@@ -44,7 +61,7 @@ priv fn Bell.open(mut b: Bell, root: str, seed: str) needs { std.sys.Unix, std.s
     b.prepare()?
     // Try again if the hash of another seed is the same.
     for n in 0..8u64 {
-        let id = std.num.max(std.hash.xxh64(seed, n), 1)
+        let id = bell_id(root, std.hash.xxh64(seed, n))
         match move (try std.sys.Unix.listen(bell_path(root, id), 1024)) {
             .Ok(fd) => {
                 b.id = id
