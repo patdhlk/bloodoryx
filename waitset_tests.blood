@@ -154,3 +154,18 @@ test "waiting works in a directory whose path is too long for a socket" {
         assert !std.sys.Fs.exists(own)? && !std.sys.Fs.exists(shared)?
     }? }
 }
+
+test "a wait notices what already rang, even if its timeout has passed" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-late") { root =>
+        let n = Notifier.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Notifier.close(move n)
+        let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Listener.close(move door)
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        assert !door.watch(mut set)?
+        assert n.notify(1)? == 1
+        assert set.wait(.Some(std.time.millis(0)))?
+        assert door.next() is .Some
+    }? }
+}

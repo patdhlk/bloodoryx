@@ -51,10 +51,11 @@ pub fn WaitSet.wait(mut w: WaitSet, timeout: Option<std.time.Duration>) -> bool
     w.bell.prepare() catch { e => fail io(e) }
     let end = Deadline.after(timeout)
     while true {
+        // Look at the bell at least once: it may have rung although the timeout has passed.
+        if w.bell.sleep(timer.sooner(end).left())? { return true }
+        // A signal can end the sleep before its time.
         if timer.passed() { return true }
         if end.passed() { return false }
-        // A signal can end the sleep before its time.
-        if w.bell.sleep(timer.sooner(end).left())? { return true }
     }
     false
 }
