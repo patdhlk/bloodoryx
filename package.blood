@@ -1,4 +1,5 @@
 Package {
     name: "bloodoryx"
+    src: "src"
     entry: "bloodoryx.demo.main"
 }
