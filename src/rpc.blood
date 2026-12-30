@@ -3,6 +3,10 @@
 ///
 /// It consists of two topics, one in each direction. A header in front of each payload says who
 /// asked and which request a response belongs to.
+///
+/// A client also learns when a request ends without a last response. A server gives a request's
+/// chunk back when it's done with it, and that queue can't overflow. So the client compares the
+/// chunks that came back with the last responses that it received.
 namespace bloodoryx
 
 @derive(Copy, Eq, Show)
@@ -23,6 +27,10 @@ pub struct RpcConfig {
 }
 
 priv const HEADER: u64 = 64
+
+/// How often a client with open requests checks that their servers are still alive. A server that
+/// is killed can't wake anyone.
+priv const CHECK_NS: u64 = 100_000_000
 
 fn RpcConfig.requests(c: RpcConfig) -> TopicConfig {
     TopicConfig {
@@ -68,7 +76,41 @@ priv fn body(move d: Draft) -> Draft {
     Draft { chunk, at: at + HEADER, bytes: bytes - HEADER, epoch }
 }
 
-pub linear struct Client { priv out: Publisher, priv answers: Subscriber, priv last_id: u64 }
+pub linear struct Client {
+    priv out: Publisher,
+    priv answers: Subscriber,
+    priv last_id: u64,
+    /// Requests that haven't ended, or whose [[End]] wasn't taken yet.
+    priv open: Vec<Open>,
+    /// When to check next that the servers are alive.
+    priv check: Deadline,
+}
+
+/// What one server slot did with a request.
+@derive(Copy, Eq)
+priv enum Part { NotAsked, Pending, Answered, Dropped, Gone }
+
+priv struct Open { id: u64, chunk: u64, parts: Vec<Part> }
+
+priv fn Open.count(o: Open, part: Part) -> u64 {
+    let n = 0u64
+    for p in o.parts { if p == part { n += 1 } }
+    n
+}
+
+/// A request that all its servers are done with, although not all of them sent a last response.
+/// No more responses to it will come.
+@derive(Copy, Eq, Show)
+pub struct End {
+    /// Matches [[Sent]]'s `id`.
+    id: u64,
+    /// How many servers sent a last response.
+    answered: u64,
+    /// How many servers ended it without one, or lost it because the client's buffer was full.
+    dropped: u64,
+    /// How many servers closed or died before they were done with it.
+    gone: u64,
+}
 
 /// A request that was sent.
 @derive(Copy, Eq, Show)
@@ -87,13 +129,12 @@ pub linear struct Response {
     priv sample: Sample,
 }
 
-/// A response that [[Client.take]] received.
-pub struct Answer<T> {
-    /// The `id` that [[Client.ask]] answered.
-    id: u64,
-    /// Whether this server is done with the request.
-    last: bool,
-    value: T,
+/// What [[Client.take]] received. `id` is the one that [[Client.ask]] answered.
+pub enum Answer<T> {
+    /// A response. `last` says whether this server is done with the request.
+    Value { id: u64, last: bool, value: T },
+    /// No more responses will come, and at least one server didn't send a last one.
+    Ended { end: End },
 }
 
 /// Connects a client. It takes over `rpc` and closes it with the port.
@@ -103,7 +144,8 @@ pub fn Client.new(move rpc: Rpc) -> Client needs { std.sys.Fs, std.sys.Poll } fa
     let answers = Subscriber.new(move responses) catch { e => { Topic.close(move requests); fail e.clone() } }
     errdefer Subscriber.close(move answers)
     let out = Publisher.new(move requests)?
-    Client { out: move out, answers: move answers, last_id: 0 }
+    out.recording = true
+    Client { out: move out, answers: move answers, last_id: 0, open: [], check: Deadline { at: .None } }
 }
 
 /// How many servers the client is connected to.
@@ -138,22 +180,115 @@ pub fn Client.send(mut c: Client, move d: Draft) -> Sent
     c.out.seg.store(head, c.answers.slot)
     c.out.seg.store(head + 8, c.answers.epoch)
     c.out.seg.store(head + 16, c.last_id)
+    let chunk = d.chunk
     let servers = c.out.send(move d)?
+    // The chunk may have carried an older request, so note first how that one ended.
+    c.note_returns()
+    if servers > 0 {
+        if c.pending().is_empty() { c.check = Deadline.after(.Some(std.time.nanos(CHECK_NS))) }
+        let parts: Vec<Part> = []
+        for s in 0..c.out.slots() { parts.push(if c.out.has(s, chunk) { .Pending } else { .NotAsked }) }
+        c.open.push(Open { id: c.last_id, chunk, parts })
+    }
     Sent { id: c.last_id, servers }
 }
 
-/// The next response, or `None` when there is none. It never waits.
+/// Notes which servers are done with which requests.
+priv fn Client.note_returns(mut c: Client) {
+    for r in c.out.returns {
+        for i in 0..c.open.len() {
+            if c.open[i].chunk == r.chunk && c.open[i].parts[r.sub] is .Pending {
+                c.open[i].parts[r.sub] = if r.gone { .Gone } else { .Dropped }
+            }
+        }
+    }
+    c.out.returns.clear()
+}
+
+/// The server slots that still have a request of this client.
+priv fn Client.pending(c: Client) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in 0..c.out.slots() {
+        for o in c.open { if o.parts[s] is .Pending { out.push(s); break } }
+    }
+    out
+}
+
+/// Notes a last response, which is all that this server will send.
+priv fn Client.note_last(mut c: Client, id: u64, server: u64) {
+    for i in 0..c.open.len() {
+        if c.open[i].id != id { continue }
+        if server < c.open[i].parts.len() && !(c.open[i].parts[server] is .NotAsked) { c.open[i].parts[server] = .Answered }
+        let o = c.open[i].clone()
+        // With a last response from everyone, there is nothing more to say.
+        if o.count(.Pending) + o.count(.Dropped) + o.count(.Gone) == 0 { let _ = try c.open.remove(i) }
+        return
+    }
+}
+
+/// Finds out which requests have ended.
+priv fn Client.follow(mut c: Client) needs { std.sys.Fs } fails { Error } {
+    c.out.follow()
+    c.note_returns()
+    let servers = if c.check.at is .None { [] } else { c.pending() }
+    if servers.is_empty() {
+        c.check = Deadline { at: .None }
+    } else if c.check.passed() {
+        c.out.reap(servers)?
+        c.out.follow()
+        c.note_returns()
+        c.check = Deadline.after(.Some(std.time.nanos(CHECK_NS)))
+    }
+}
+
+/// The index of an ended request. Only call it when all responses that were there before the
+/// last `follow` have been received, because a last response can be among them.
+priv fn Client.find_end(c: Client) -> Option<u64> {
+    for i in 0..c.open.len() { if c.open[i].count(.Pending) == 0 { return .Some(i) } }
+    .None
+}
+
+/// The next request that ended without a last response from each of its servers, or `None`. Each
+/// is told once. It never waits, and answers `None` while there are responses to receive.
+pub fn Client.ended(mut c: Client) -> Option<End> needs { std.sys.Fs } fails { Error } {
+    c.follow()?
+    if c.answers.ready()? { return .None }
+    let .Some(i) = c.find_end() else { return .None }
+    let o = c.open[i].clone()
+    let _ = try c.open.remove(i)
+    .Some(End { id: o.id, answered: o.count(.Answered), dropped: o.count(.Dropped), gone: o.count(.Gone) })
+}
+
+/// Whether there is a response or an [[End]].
+priv fn Client.ready(mut c: Client) -> bool needs { std.sys.Fs } fails { Error } {
+    c.follow()?
+    c.answers.ready()? || c.find_end() is .Some
+}
+
+/// The next response, or `None` when there is none. It never waits. Call `ended` too, or `wait`
+/// returns at once as long as there is a request that ended without a last response.
 pub fn Client.receive(mut c: Client) -> Option<Response> needs { std.sys.Fs } fails { Error } {
     let .Some(s) = c.answers.receive()? else { return .None }
     let id = c.answers.read_u64(s, 0)
     let last = c.answers.read_u64(s, 8) != 0
+    if last { c.note_last(id, c.answers.read_u64(s, 16)) }
     .Some(Response { id, last, sample: move s })
 }
 
-/// Sleeps until a response arrives. See [[Subscriber.wait]].
+/// Sleeps until a response arrives or a request ends without one. See [[Subscriber.wait]].
 pub fn Client.wait(mut c: Client, timeout: Option<std.time.Duration>) -> bool
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
-    c.answers.wait(timeout)?
+    if c.ready()? { return true }
+    let end = Deadline.after(timeout)
+    while true {
+        c.answers.arm()?
+        let found = c.ready()?
+        if !found && !end.passed() { c.answers.sleep(c.check.sooner(end))? }
+        c.answers.disarm()
+        if found { return true }
+        if end.passed() { return c.ready()? }
+    }
+    false
 }
 
 pub fn Client.read_u64(c: Client, r: Response, offset: u64) -> u64 { c.answers.read_u64(r.sample, HEADER + offset) }
@@ -163,15 +298,17 @@ pub fn Client.read<T: bind.Pack>(c: Client, r: Response) -> T fails { Error } {
     c.answers.read_at<T>(r.sample.from, r.sample.epoch, r.sample.at + HEADER, r.sample.bytes - HEADER)?
 }
 
-/// Receives the next response as a value, or `None` when there is none. The same as `receive`,
-/// `read` and `release`.
+/// Receives the next response as a value, or learns that a request ended without one. Answers
+/// `None` when there is nothing new. The same as `receive`, `read` and `release`, and `ended`.
 pub fn Client.take<T: bind.Pack>(mut c: Client) -> Option<Answer<T>> needs { std.sys.Fs } fails { Error } {
-    let .Some(r) = c.receive()? else { return .None }
+    let .Some(r) = c.receive()? else {
+        return if c.ended()? is .Some(end) { .Some(.Ended { end }) } else { .None }
+    }
     let id = r.id
     let last = r.last
     let got = try c.read<T>(r)
     c.release(move r)
-    match move got { .Ok(value) => .Some(Answer { id, last, value }), .Err(e) => fail e.clone() }
+    match move got { .Ok(value) => .Some(.Value { id, last, value }), .Err(e) => fail e.clone() }
 }
 
 pub fn Client.release(mut c: Client, move r: Response) {
@@ -180,9 +317,13 @@ pub fn Client.release(mut c: Client, move r: Response) {
 }
 
 /// Includes this port in the set's next wait only, and answers whether it already has something
-/// to receive. See [[WaitSet]].
+/// to receive, or a request that ended. See [[WaitSet]]. While requests are open, the set wakes up
+/// about every 100 ms to check that their servers are alive.
 pub fn Client.watch(mut c: Client, mut set: WaitSet) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Poll } fails { Error } {
-    c.answers.watch(mut set)?
+    c.answers.arm_in(mut set)?
+    let ready = c.ready()?
+    set.soonest = c.check.sooner(Deadline { at: set.soonest }).at
+    set.include(ready)
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Fs, std.sys.Poll } {
@@ -243,6 +384,7 @@ priv fn Server.answer(mut s: Server, q: Request, move d: Draft, last: bool) -> b
     let head = d.at - HEADER
     s.out.seg.store(head, q.id)
     s.out.seg.store(head + 8, if last { 1 } else { 0 })
+    s.out.seg.store(head + 16, s.inbox.slot)
     s.out.send_to(q.client, q.client_epoch, move d)?
 }
 
@@ -257,7 +399,12 @@ pub fn Server.stream(mut s: Server, q: Request, move d: Draft) -> bool
 pub fn Server.reply(mut s: Server, move q: Request, move d: Draft) -> bool
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
     let sent = try s.answer(q, move d, true)
-    s.drop_request(move q)
+    if sent is .Ok(true) {
+        // The response has already woken the client.
+        s.finish(move q)
+    } else {
+        s.drop_request(move q)?
+    }
     match sent { .Ok(ok) => ok, .Err(e) => fail e.clone() }
 }
 
@@ -273,13 +420,19 @@ pub fn Server.respond_more<T: bind.Pack>(mut s: Server, q: Request, value: T) ->
 /// ends even if this fails.
 pub fn Server.respond<T: bind.Pack>(mut s: Server, move q: Request, value: T) -> bool
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
-    let .Some(d) = s.draft() else { s.drop_request(move q); fail .TooManyDrafts }
-    s.write(d, value) catch { e => { s.discard(move d); s.drop_request(move q); fail e.clone() } }
+    let .Some(d) = s.draft() else { s.drop_request(move q)?; fail .TooManyDrafts }
+    s.write(d, value) catch { e => { s.discard(move d); s.drop_request(move q)?; fail e.clone() } }
     s.reply(move q, move d)?
 }
 
-/// Ends the request without a response. The client isn't told.
-pub fn Server.drop_request(mut s: Server, move q: Request) {
+/// Ends the request without a last response. The client learns it from [[Client.ended]].
+pub fn Server.drop_request(mut s: Server, move q: Request) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let client = q.client
+    s.finish(move q)
+    s.out.nudge(client)?
+}
+
+priv fn Server.finish(mut s: Server, move q: Request) {
     let Request { sample, .. } = move q
     s.inbox.release(move sample)
 }
@@ -290,8 +443,11 @@ pub fn Server.watch(mut s: Server, mut set: WaitSet) -> bool needs { std.sys.Fs,
     s.inbox.watch(mut set)?
 }
 
-pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Poll } {
+/// Disconnects. Clients learn that this server won't answer their open requests.
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let Server { inbox, out } = move s
     Subscriber.close(move inbox)
+    // A client that can't be woken finds out at its next check.
+    out.nudge_all() ?? ()
     Publisher.close(move out)
 }

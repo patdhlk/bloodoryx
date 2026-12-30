@@ -117,11 +117,11 @@ test "typed requests, streams and refusals" {
                 assert s.respond(move q, "x=${pose.x}")?
             }
             assert part && pose == Pose { x: i.to_f64(), y: 1.0, id: 3 }
-            let .Some(a) = c.take<str>()? else { assert false; return }
-            assert a.id == sent.id && !a.last && a.value == "part"
+            assert c.take<str>()? is .Some(.Value { id, last, value }) && id == sent.id && !last && value == "part"
             if i % 5 != 4 {
-                let .Some(b) = c.take<str>()? else { assert false; return }
-                assert b.id == sent.id && b.last && b.value == "x=${i.to_f64()}"
+                assert c.take<str>()? is .Some(.Value { id, last, value }) && id == sent.id && last && value == "x=${i.to_f64()}"
+            } else {
+                assert c.take<str>()? is .Some(.Ended { end }) && end == End { id: sent.id, answered: 0, dropped: 1, gone: 0 }
             }
             assert c.take<str>()? is .None
         }

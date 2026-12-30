@@ -25,3 +25,5 @@ jobs:
       - run: blood build bloodoryx.demo.main -o bx
       - name: Kill a blackboard's writer while a reader checks its values
         run: src/demo/crash.sh ./bx
+      - name: Drop requests, and close and kill their server while the client sleeps
+        run: src/demo/lost.sh ./bx

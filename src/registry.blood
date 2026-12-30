@@ -6,7 +6,7 @@
 namespace bloodoryx
 
 priv const MAGIC: u64 = 0x31_78_79_72_6f_64_6c_62
-priv const VERSION: u64 = 4
+priv const VERSION: u64 = 5
 
 // Layout, in bytes.
 priv const VERSION_AT: u64 = 8
@@ -187,15 +187,20 @@ fn Registry.guard(r: Registry) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { E
 fn Registry.reap(r: Registry) needs { std.sys.Fs } fails { Error } {
     for side in [Side.Sender, Side.Receiver] {
         for slot in 0..r.count(side) {
-            if r.epoch(side, slot) == 0 { continue }
-            let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
-            if move got is .Some(lock) {
-                // The process is dead, and its bells with it.
-                if side is .Receiver { std.sys.Fs.remove(bell_path(r.root, r.bell(slot))) ?? () }
-                r.vacate(side, slot)
-                std.sys.Fs.Lock.release(move lock)
-            }
+            r.reap_slot(side, slot)?
         }
+    }
+}
+
+/// Removes the port in a slot if its process died. The caller holds the guard.
+fn Registry.reap_slot(r: Registry, side: Side, slot: u64) needs { std.sys.Fs } fails { Error } {
+    if r.epoch(side, slot) == 0 { return }
+    let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
+    if move got is .Some(lock) {
+        // The process is dead, and its bells with it.
+        if side is .Receiver { std.sys.Fs.remove(bell_path(r.root, r.bell(slot))) ?? () }
+        r.vacate(side, slot)
+        std.sys.Fs.Lock.release(move lock)
     }
 }
 

@@ -3,7 +3,7 @@ namespace bloodoryx.demo
 
 /// macOS has no `/dev/shm`.
 priv const ROOT: str = match std.os.target() { .MacOs => "/tmp", _ => "/dev/shm" }
-priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  set + get        a blackboard, with checks that no value is torn\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
+priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  lose + refuse, quit or hang   requests that nobody answers\n  set + get        a blackboard, with checks that no value is torn\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
 
 priv fn topic(name: str, bytes: u64) -> bloodoryx.Topic needs { std.sys.Fs } fails { bloodoryx.Error } {
     bloodoryx.Topic.open_or_create(ROOT, name, bloodoryx.TopicConfig { payload_bytes: bytes })?
@@ -131,10 +131,49 @@ priv fn serve(n: u64) needs { std.sys.Host } fails { bloodoryx.Error } {
                 s.write_u64(d, 0, s.read_u64(q, 0) * 2)
                 let _ = s.reply(move q, move d)?
                 done += 1
-            } else { s.drop_request(move q) }
+            } else { s.drop_request(move q)? }
         }
     }
     std.sys.Clock.sleep(std.time.millis(50))
+}
+
+/// Sends `n` requests, one after the other, that `refuse`, `quit` or `hang` won't answer. Waits
+/// without a timeout, so it only ends if it learns that each request has ended.
+priv fn lose(n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let c = bloodoryx.Client.new(bloodoryx.Rpc.open_or_create(ROOT, "lost", bloodoryx.RpcConfig {})?)?
+    defer bloodoryx.Client.close(move c)
+    while c.servers()? == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    let dropped = 0u64
+    let gone = 0u64
+    let start = std.perf.now_ns()
+    for i in 0..n {
+        let sent = c.ask(i)?
+        assert sent.servers == 1
+        let _ = c.wait(.None)?
+        let .Some(end) = c.ended()? else { assert false; return }
+        assert end.id == sent.id && end.answered == 0
+        dropped += end.dropped
+        gone += end.gone
+    }
+    std.sys.Stdio.write_out("$dropped dropped, $gone gone, ${(std.perf.now_ns() - start) / n / 1000} us each\n")?
+}
+
+/// A server that drops `n` requests, or doesn't look at them and closes or hangs.
+priv fn ignore(how: str, n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let s = bloodoryx.Server.new(bloodoryx.Rpc.open_or_create(ROOT, "lost", bloodoryx.RpcConfig {})?)?
+    defer bloodoryx.Server.close(move s)
+    if how != "refuse" {
+        let _ = s.wait(.None)?
+        std.sys.Stdio.write_out("got a request\n")?
+        std.sys.Clock.sleep(if how == "quit" { std.time.millis(30) } else { std.time.seconds(60) })
+        return
+    }
+    for _ in 0..n {
+        let _ = s.wait(.None)?
+        // Give the client the time to fall asleep.
+        std.sys.Clock.sleep(std.time.millis(2))
+        if s.receive()? is .Some(q) { s.drop_request(move q)? }
+    }
 }
 
 /// Serves `pub`, `raise` and `call` from one loop, until it has COUNT of each.
@@ -179,7 +218,7 @@ priv fn hub(n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoEr
                 server.write_u64(d, 0, server.read_u64(q, 0) * 2)
                 let _ = server.reply(move q, move d)?
                 requests += 1
-            } else { server.drop_request(move q) }
+            } else { server.drop_request(move q)? }
         }
         ticks += tick.due()
     }
@@ -277,6 +316,8 @@ pub fn main() -> u8 fails { bloodoryx.Error, std.sys.IoError, std.Malformed, std
             "serve" => serve(n)?,
             "set" => set(n, bytes)?,
             "get" => get(n, bytes)?,
+            "lose" => lose(n)?,
+            "refuse" | "quit" | "hang" => ignore(a[0], n)?,
             "hub" => hub(n)?,
             // Takes one sample and keeps it, asleep, to be killed by a crash test.
             "hold" => {

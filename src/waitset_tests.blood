@@ -41,7 +41,10 @@ test "a set wakes for any of its ports, before and during the sleep" {
                 2 => {
                     if client.draft() is .Some(d) { let _ = client.send(move d)? }
                     assert set.wait(.None)?
-                    assert server.receive()? is .Some(q) && { server.drop_request(move q); true }
+                    assert server.receive()? is .Some(q) && { server.drop_request(move q)?; true }
+                    // The client is told, which has to ring the bell too.
+                    assert !cam.watch(mut set)? && set.wait(.Some(std.time.millis(0)))?
+                    assert client.ended()? is .Some(e) && e.dropped == 1
                 }
                 _ => {}
             }

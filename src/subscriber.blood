@@ -96,7 +96,7 @@ pub fn Subscriber.receive(mut s: Subscriber) -> Option<Sample> needs { std.sys.F
 }
 
 /// Whether `receive` has something to look at.
-priv fn Subscriber.ready(mut s: Subscriber) -> bool needs { std.sys.Fs } fails { Error } {
+fn Subscriber.ready(mut s: Subscriber) -> bool needs { std.sys.Fs } fails { Error } {
     for from in 0..s.topic.config.max_publishers {
         let now = s.topic.reg.epoch(.Sender, from)
         if s.waiting(from) { return true }
@@ -131,6 +131,20 @@ pub fn Subscriber.wait(mut s: Subscriber, timeout: Option<std.time.Duration>) ->
     }
     false
 }
+
+/// Announces that this port is about to sleep, on its own bell or in a set. It must look at
+/// everything that can end its wait after this.
+fn Subscriber.arm(mut s: Subscriber) needs { std.sys.Unix, std.sys.Poll } fails { Error } {
+    s.bell.arm(s.topic.reg, s.slot, mut s.ticket)?
+}
+fn Subscriber.arm_in(mut s: Subscriber, mut set: WaitSet) needs { std.sys.Unix, std.sys.Poll } fails { Error } {
+    set.bell.arm(s.topic.reg, s.slot, mut s.ticket)?
+}
+fn Subscriber.sleep(mut s: Subscriber, until: Deadline) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = s.bell.sleep(until.left())?
+}
+/// Ends what `arm` began.
+fn Subscriber.disarm(mut s: Subscriber) { s.topic.reg.set_ticket(s.slot, 0) }
 
 /// Includes this port in the set's next wait only, and answers whether it already has something
 /// to receive. See [[WaitSet]].

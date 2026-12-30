@@ -14,7 +14,7 @@ priv fn ask(mut c: Client, a: u64, b: u64) -> Sent needs { std.sys.Host } fails 
 /// Answers one request with the sum of its two numbers.
 priv fn serve(mut s: Server) -> bool needs { std.sys.Host } fails { Error } {
     let .Some(q) = s.receive()? else { return false }
-    let .Some(d) = s.draft() else { s.drop_request(move q); return false }
+    let .Some(d) = s.draft() else { s.drop_request(move q)?; return false }
     s.write_u64(d, 0, s.read_u64(q, 0) + s.read_u64(q, 8))
     s.reply(move q, move d)?
 }
@@ -68,10 +68,175 @@ test "a server can stream, and notices that a client is gone" {
         let second = answer(mut a) ?? .None
         Client.close(move a)
         let after = true
-        if s.draft() is .Some(d) { after = s.reply(move req, move d)? } else { s.drop_request(move req) }
+        if s.draft() is .Some(d) { after = s.reply(move req, move d)? } else { s.drop_request(move req)? }
         assert sent is .Ok(x) && x.servers == 1
         assert results == [true, true, true]
         assert first == .Some((1, 0, false)) && second == .Some((1, 1, false))
         assert !after
+    }? }
+}
+
+/// Receives one request and drops it.
+priv fn refuse(mut s: Server) -> bool needs { std.sys.Host } fails { Error } {
+    let .Some(q) = s.receive()? else { return false }
+    s.drop_request(move q)?
+    true
+}
+
+/// Ends a server as a process that is killed does: its locks are gone, and nobody was told.
+priv fn kill_server(move s: Server) needs { std.sys.Host } {
+    let Server { inbox, out } = move s
+    let Subscriber { topic: requests, lock: a, links, bell, .. } = move inbox
+    let Publisher { topic: responses, seg, lock: b, ringer, .. } = move out
+    std.sys.Fs.Lock.release(move a)
+    std.sys.Fs.Lock.release(move b)
+    links.drain_with() { move l => if move l is .Some(link) { let Link { seg: mapped, .. } = move link; Segment.close(move mapped) } }
+    Bell.close(move bell)
+    Ringer.close(move ringer)
+    Segment.close(move seg)
+    Topic.close(move requests)
+    Topic.close(move responses)
+}
+
+test "a client learns that a request was dropped, once" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-drop") { root =>
+        let s = Server.new(rpc(root)?)?
+        defer Server.close(move s)
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        for i in 0..50u64 {
+            let a = ask(mut c, i, 1)?
+            let b = ask(mut c, i, 2)?
+            assert c.ended()? == .None && !c.wait(.Some(std.time.millis(0)))?
+            assert refuse(mut s)? && serve(mut s)?
+            assert c.wait(.None)?
+            // The response comes first, although the other request ended earlier.
+            assert c.ended()? == .None
+            assert answer(mut c)? == .Some((b.id, i + 2, true))
+            assert c.wait(.None)?
+            assert c.ended()? == .Some(End { id: a.id, answered: 0, dropped: 1, gone: 0 })
+            assert c.ended()? == .None && !c.wait(.Some(std.time.millis(0)))?
+        }
+        assert c.open.is_empty()
+    }? }
+}
+
+test "with several servers, a request ends when all of them are done" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-both") { root =>
+        // This one is gone when the others connect, so their slots differ between the topics.
+        let a = Server.new(rpc(root)?)?
+        defer Server.close(move a)
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        {
+            let b = Server.new(rpc(root)?)?
+            defer Server.close(move b)
+            let both = ask(mut c, 1, 1)?
+            assert both.servers == 2
+            assert serve(mut a)? && answer(mut c)? == .Some((both.id, 2, true))
+            assert c.ended()? == .None
+            assert serve(mut b)? && answer(mut c)? == .Some((both.id, 2, true))
+            assert c.ended()? == .None && c.open.is_empty()
+
+            let one = ask(mut c, 2, 2)?
+            assert refuse(mut a)? && c.ended()? == .None
+            assert serve(mut b)? && c.ended()? == .None
+            assert answer(mut c)? == .Some((one.id, 4, true))
+            assert c.ended()? == .Some(End { id: one.id, answered: 1, dropped: 1, gone: 0 })
+
+            let left = ask(mut c, 3, 3)?
+            assert left.servers == 2 && refuse(mut a)?
+            assert c.ended()? == .None
+        }
+        // The other server closed without looking at the last request.
+        assert c.ended()? == .Some(End { id: 3, answered: 0, dropped: 1, gone: 1 })
+        assert ask(mut c, 4, 4)?.servers == 1
+        assert serve(mut a)? && answer(mut c)? is .Some && c.ended()? == .None
+    }? }
+}
+
+test "answers that a server sent before it closed still count" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-late-close") { root =>
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        {
+            let s = Server.new(rpc(root)?)?
+            defer Server.close(move s)
+            // The client has to know a server's segment before that server closes.
+            let hello = ask(mut c, 0, 0)?
+            assert serve(mut s)? && answer(mut c)? == .Some((hello.id, 0, true))
+            let _ = ask(mut c, 1, 1)?
+            let _ = ask(mut c, 2, 2)?
+            let _ = ask(mut c, 3, 3)?
+            assert serve(mut s)? && refuse(mut s)?
+        }
+        assert c.ended()? == .None
+        assert answer(mut c)? == .Some((2, 2, true))
+        assert c.ended()? == .Some(End { id: 3, answered: 0, dropped: 1, gone: 0 })
+        assert c.ended()? == .Some(End { id: 4, answered: 0, dropped: 0, gone: 1 })
+        assert c.ended()? == .None && c.open.is_empty()
+    }? }
+}
+
+test "a client that sleeps finds out that its server was killed" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-killed") { root =>
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        for round in 0..2u64 {
+            let s = Server.new(rpc(root)?)?
+            let sent = try ask(mut c, 1, 1)
+            kill_server(move s)
+            assert sent is .Ok(x) && x.servers == 1
+            // Nobody has noticed yet.
+            assert c.ended()? == .None
+            if round == 0 {
+                assert c.wait(.None)?
+            } else {
+                while !c.watch(mut set)? { let _ = set.wait(.None)? }
+            }
+            assert c.ended()? is .Some(e) && e.gone == 1 && e.dropped == 0
+            assert c.ended()? == .None
+        }
+    }? }
+}
+
+test "a response that found no room ends the request" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-no-room") { root =>
+        let s = Server.new(rpc(root)?)?
+        defer Server.close(move s)
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        // The client's buffer has room for 4 responses.
+        for i in 1..5u64 {
+            assert ask(mut c, i, 0)?.servers == 1
+            assert serve(mut s)?
+        }
+        let lost = ask(mut c, 5, 0)?
+        assert lost.servers == 1 && !serve(mut s)?
+        for i in 1..5u64 {
+            assert c.ended()? == .None
+            assert answer(mut c)? == .Some((i, i, true))
+        }
+        assert c.ended()? == .Some(End { id: lost.id, answered: 0, dropped: 1, gone: 0 })
+    }? }
+}
+
+test "a server that closes wakes its clients at once" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-close-wakes") { root =>
+        let c = Client.new(rpc(root)?)?
+        defer Client.close(move c)
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        {
+            let s = Server.new(rpc(root)?)?
+            defer Server.close(move s)
+            assert ask(mut c, 1, 1)?.servers == 1
+            assert !c.watch(mut set)?
+        }
+        // Without a ring, this would find nothing before the client's next check.
+        assert set.wait(.Some(std.time.millis(0)))?
+        assert c.ended()? == .Some(End { id: 1, answered: 0, dropped: 0, gone: 1 })
     }? }
 }
