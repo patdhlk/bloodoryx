@@ -1,0 +1,160 @@
+namespace bloodoryx
+
+@derive(Eq, Show, bind.Pack)
+priv enum Shape2 { Dot, Circle { radius: f64 }, Named { name: str } }
+
+@derive(Eq, Show, bind.Pack)
+priv struct Scan { stamp: u64, frame: str, ranges: Vec<f32>, shape: Shape2, note: Option<str>, valid: bool }
+
+@derive(Copy, Eq, Show, bind.Pack)
+priv struct Pose { x: f64, y: f64, id: u32 }
+
+priv fn scan(i: u64) -> Scan {
+    let ranges: Vec<f32> = []
+    for k in 0..i % 20 { ranges.push(0.5 + k.to_f32()) }
+    let shape: Shape2 = match i % 3 { 0 => .Dot, 1 => .Circle { radius: 2.5 }, _ => .Named { name: "ü$i" } }
+    Scan { stamp: i * 0x1234_5678_9abc, frame: "lidar/$i", ranges, shape, note: if i % 2 == 0 { .Some("n") } else { .None }, valid: i % 2 == 1 }
+}
+
+priv fn topic(root: str, bytes: u64, format: u64) -> Topic needs { std.sys.Fs } fails { Error } {
+    Topic.open_or_create(root, "typed", TopicConfig { payload_bytes: bytes, format })?
+}
+
+test "values with strings, lists, enums and options arrive intact" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-typed") { root =>
+        let p = Publisher.new(topic(root, 256, 0)?)?
+        defer Publisher.close(move p)
+        let s = Subscriber.new(topic(root, 256, 0)?)?
+        defer Subscriber.close(move s)
+        assert s.take<Scan>()? == .None
+        for i in 0..500u64 {
+            assert p.publish(scan(i))? == 1
+            assert payload_bytes_for(scan(i)) <= 256
+            assert s.take<Scan>()? == .Some(scan(i))
+        }
+        assert s.take<Scan>()? == .None
+    }? }
+}
+
+test "a value can fill its payload exactly, and one that is too large is refused" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-large") { root =>
+        let p = Publisher.new(topic(root, 64, 0)?)?
+        defer Publisher.close(move p)
+        let s = Subscriber.new(topic(root, 64, 0)?)?
+        defer Subscriber.close(move s)
+        // 8 bytes for the length, 1 for the text's own length, and 55 for the text.
+        let fits = "x".repeat(55)
+        assert payload_bytes_for(fits) == 64
+        // More often than there are drafts, so a refused value must give its draft back.
+        for _ in 0..10u64 {
+            assert (try p.publish("x".repeat(56))) is .Err(e) && e == .TooLarge { needed: 72, limit: 64 }
+        }
+        assert p.publish(fits)? == 1
+        assert s.take<str>()? == .Some(fits)
+        assert p.publish("")? == 1
+        assert s.take<str>()? == .Some("")
+    }? }
+}
+
+test "bytes that aren't the wanted type are refused, and the next value still arrives" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-wrong") { root =>
+        let p = Publisher.new(topic(root, 256, 0)?)?
+        defer Publisher.close(move p)
+        let s = Subscriber.new(topic(root, 256, 0)?)?
+        defer Subscriber.close(move s)
+        // More often than `max_held`, so a refused payload must be released.
+        for i in 0..20u64 {
+            if i % 2 == 0 { assert p.publish(scan(i))? == 1 } else {
+                // A payload that was written by hand, with a length that is far too large.
+                if p.draft() is .Some(d) {
+                    p.write_u64(d, 0, if i % 4 == 1 { std.u64.MAX } else { 249 })
+                    let _ = p.send(move d)?
+                }
+            }
+            assert (try s.take<Pose>()) is .Err(e) && e == .WrongType
+            assert p.publish(Pose { x: 1.0, y: -0.5, id: 7 })? == 1
+            assert s.take<Pose>()? == .Some(Pose { x: 1.0, y: -0.5, id: 7 })
+        }
+    }? }
+}
+
+test "another format can't open the service" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-format") { root =>
+        let t = topic(root, 64, 1)?
+        defer Topic.close(move t)
+        match try topic(root, 64, 2) {
+            .Ok(u) => { Topic.close(move u); assert false }
+            .Err(e) => assert e == .Incompatible,
+        }
+        let r = Rpc.open_or_create(root, "r", RpcConfig { format: 1 })?
+        defer Rpc.close(move r)
+        match try Rpc.open_or_create(root, "r", RpcConfig { format: 2 }) {
+            .Ok(u) => { Rpc.close(move u); assert false }
+            .Err(e) => assert e == .Incompatible,
+        }
+        let found = discover(root)?
+        assert found[0].kind == .Rpc(RpcConfig { format: 1 })
+    }? }
+}
+
+test "typed requests, streams and refusals" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-typed-rpc") { root =>
+        let config = RpcConfig { request_bytes: 64, response_bytes: 32 }
+        let s = Server.new(Rpc.open_or_create(root, "r", config)?)?
+        defer Server.close(move s)
+        let c = Client.new(Rpc.open_or_create(root, "r", config)?)?
+        defer Client.close(move c)
+        for i in 0..50u64 {
+            let sent = c.ask(Pose { x: i.to_f64(), y: 1.0, id: 3 })?
+            assert sent.servers == 1
+            let .Some(q) = s.receive()? else { assert false; return }
+            let pose = s.read<Pose>(q) ?? Pose { x: -1.0, y: 0.0, id: 0 }
+            let part = s.respond_more(q, "part") ?? false
+            // Ends the request although the response doesn't fit.
+            if i % 5 == 4 {
+                assert (try s.respond(move q, "y".repeat(40))) is .Err(e) && e == .TooLarge { needed: 56, limit: 32 }
+            } else {
+                assert s.respond(move q, "x=${pose.x}")?
+            }
+            assert part && pose == Pose { x: i.to_f64(), y: 1.0, id: 3 }
+            let .Some(a) = c.take<str>()? else { assert false; return }
+            assert a.id == sent.id && !a.last && a.value == "part"
+            if i % 5 != 4 {
+                let .Some(b) = c.take<str>()? else { assert false; return }
+                assert b.id == sent.id && b.last && b.value == "x=${i.to_f64()}"
+            }
+            assert c.take<str>()? is .None
+        }
+    }? }
+}
+
+test "random bytes never crash a reader" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-fuzz") { root =>
+        let p = Publisher.new(topic(root, 128, 0)?)?
+        defer Publisher.close(move p)
+        let s = Subscriber.new(topic(root, 128, 0)?)?
+        defer Subscriber.close(move s)
+        let seed = 0x9e37_79b9_7f4a_7c15u64
+        let refused = 0u64
+        for round in 0..20_000u64 {
+            let .Some(d) = p.draft() else { assert false; return }
+            // Half are pure noise. The others are a real value with one word changed.
+            if round % 2 == 0 { p.write(d, scan(round % 7)) ?? () }
+            let from = if round % 2 == 0 { round % 8 } else { 1u64 }
+            let to = if round % 2 == 0 { from + 1 } else { 16u64 }
+            if round % 2 == 1 { p.write_u64(d, 0, seed % 121) }
+            for w in from..to {
+                seed = seed ^ (seed << 13)
+                seed = seed ^ (seed >> 7)
+                seed = seed ^ (seed << 17)
+                p.write_u64(d, w * 8, seed)
+            }
+            assert p.send(move d)? == 1
+            match try s.take<Scan>() {
+                .Ok(v) => assert v is .Some,
+                .Err(e) => { assert e == .WrongType; refused += 1 }
+            }
+        }
+        assert refused > 10_000
+    }? }
+}

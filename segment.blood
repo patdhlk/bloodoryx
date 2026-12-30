@@ -1,0 +1,58 @@
+/// A shared memory segment: a file on a memory-backed file system, mapped read-write.
+namespace bloodoryx
+
+pub linear struct Segment {
+    map: std.SharedReadWriteMap,
+    pin: std.SharedRwPin,
+}
+
+/// Creates a zeroed segment of `bytes`. Fails if `path` exists.
+pub fn Segment.create(path: str, bytes: u64) -> Segment needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, bytes)?
+    Segment.map(fd, path)?
+}
+
+pub fn Segment.open(path: str) -> Segment needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    Segment.map(fd, path)?
+}
+
+priv fn Segment.map(fd: std.os.Fd, path: str) -> Segment needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map = std.sys.mmap_shm_rw_fd(fd)?
+    match move map.handle().try_pin() {
+        .Some(pin) => Segment { map: move map, pin: move pin },
+        .None => {
+            std.SharedReadWriteMap.close(move map) ?? ()
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+}
+
+/// Unmaps the segment. Other processes keep their own mapping.
+pub fn Segment.close(move s: Segment) {
+    let Segment { map, pin } = move s
+    std.SharedRwPin.release(move pin)
+    std.SharedReadWriteMap.close(move map) ?? ()
+}
+
+pub fn Segment.load(s: Segment, at: u64) -> u64 { s.pin.load_u64_le(at) }
+/// Stores bytes at `at`, a multiple of 8. The length must be a multiple of 8 too.
+fn Segment.store_bytes(s: Segment, at: u64, bytes: [u8]) {
+    assert bytes.len % 8 == 0
+    for i in 0..bytes.len / 8 { s.store(at + i * 8, std.bytes.load_u64_le(bytes, i * 8)) }
+}
+
+/// Copies `n` bytes at `at` out of the segment.
+fn Segment.load_bytes(s: Segment, at: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 {
+        let copied = s.pin.copy_out(at, mut out.items.slice_mut(0, n))
+        assert copied == n
+    }
+    out
+}
+
+pub fn Segment.store(s: Segment, at: u64, v: u64) { put(s.pin, at, v) }

@@ -1,0 +1,236 @@
+/// The sending port. It owns a segment that holds its payload chunks and, for each subscriber
+/// slot, a connection: a queue of sent chunks and a queue of returned ones.
+namespace bloodoryx
+
+/// Reference counts stay in the publisher's own memory. A subscriber returns a chunk through
+/// the connection, so no count is shared between processes.
+pub linear struct Publisher {
+    priv topic: Topic,
+    seg: Segment,
+    priv lock: std.sys.Fs.Lock,
+    priv slot: u64,
+    priv epoch: u64,
+    /// Epoch of the subscriber that each connection was set up for, or 0.
+    priv peers: Vec<u64>,
+    /// Whether subscriber `s` has chunk `i`, at `s * chunks + i`.
+    priv held: Vec<bool>,
+    priv refs: Vec<u64>,
+    priv free: Vec<u64>,
+    priv drafts: u64,
+    /// The last `history` chunks, as a ring that starts at `oldest` once it's full.
+    priv past: Vec<u64>,
+    priv oldest: u64,
+    priv ringer: Ringer,
+}
+
+/// A chunk to write into. The compiler refuses code that doesn't send or discard it.
+pub linear struct Draft { chunk: u64, at: u64, bytes: u64, epoch: u64 }
+
+@derive(Copy, Eq)
+struct Connection { ack: u64, sent: Queue, returned: Queue }
+
+fn connection_bytes(c: TopicConfig) -> u64 {
+    LINE + Queue.bytes(c.buffer) + Queue.bytes(c.buffer + c.max_held + 1)
+}
+
+fn connection(c: TopicConfig, sub: u64) -> Connection {
+    let base = sub * connection_bytes(c)
+    let sent = base + LINE
+    Connection {
+        ack: base,
+        sent: Queue.at(sent, c.buffer),
+        returned: Queue.at(sent + Queue.bytes(c.buffer), c.buffer + c.max_held + 1),
+    }
+}
+
+fn chunk_at(c: TopicConfig, chunk: u64) -> u64 {
+    c.max_subscribers * connection_bytes(c) + chunk * round_up(c.payload_bytes, LINE)
+}
+
+/// Connects a publisher. It takes over `topic` and closes it with the port.
+pub fn Publisher.new(move topic: Topic) -> Publisher needs { std.sys.Fs } fails { Error } {
+    errdefer Topic.close(move topic)
+    let c = topic.config
+    let guard = topic.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    let Claim { slot, epoch, lock } = topic.reg.claim(.Sender)?
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let seg = Segment.create(data_path(topic.reg.base, slot, epoch), chunk_at(c, c.chunks())) catch { e => fail io(e) }
+    topic.reg.set_epoch(.Sender, slot, epoch)
+    let free: Vec<u64> = []
+    for i in 0..c.chunks() { free.push(i) }
+    let p = Publisher {
+        topic: move topic, seg: move seg, lock: move lock, slot, epoch,
+        peers: Vec.filled(c.max_subscribers, 0),
+        held: Vec.filled(c.max_subscribers * c.chunks(), false),
+        refs: Vec.filled(c.chunks(), 0),
+        free, drafts: 0, past: [], oldest: 0, ringer: Ringer.new(c.max_subscribers),
+    }
+    p.settle()
+    p
+}
+
+priv fn Publisher.unref(mut p: Publisher, chunk: u64) {
+    p.refs[chunk] -= 1
+    if p.refs[chunk] == 0 { p.free.push(chunk) }
+}
+
+/// Follows subscribers that came or went, and takes back returned chunks.
+priv fn Publisher.settle(mut p: Publisher) {
+    let c = p.topic.config
+    for s in 0..c.max_subscribers {
+        let conn = connection(c, s)
+        let now = p.topic.reg.epoch(.Receiver, s)
+        if now != p.peers[s] {
+            // The old subscriber is gone, and a new one waits for `ack` before it touches the
+            // queues. So the publisher is alone here, and can take everything back.
+            for i in 0..c.chunks() { p.take_back(s, i) }
+            conn.sent.reset(p.seg.pin)
+            conn.returned.reset(p.seg.pin)
+            p.seg.store(conn.ack, now)
+            p.peers[s] = now
+            if now != 0 {
+                let n = p.past.len()
+                for i in 0..n { let _ = p.deliver(s, p.past[(p.oldest + i) % n]) }
+            }
+        } else if now != 0 {
+            while conn.returned.pop(p.seg.pin) is .Some(i) {
+                if i < c.chunks() { p.take_back(s, i) }
+            }
+        }
+    }
+}
+
+/// Takes chunk `i` back from subscriber `s`, if it has it.
+priv fn Publisher.take_back(mut p: Publisher, s: u64, i: u64) {
+    let at = s * p.topic.config.chunks() + i
+    if p.held[at] {
+        p.held[at] = false
+        p.unref(i)
+    }
+}
+
+priv fn Publisher.deliver(mut p: Publisher, s: u64, chunk: u64) -> bool {
+    let c = p.topic.config
+    if p.peers[s] == 0 || !connection(c, s).sent.push(p.seg.pin, chunk) { return false }
+    p.held[s * c.chunks() + chunk] = true
+    p.refs[chunk] += 1
+    true
+}
+
+/// Wakes the subscribers that sleep.
+priv fn Publisher.ring(mut p: Publisher) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    p.seg.pin.fence_seq_cst()
+    for s in 0..p.topic.config.max_subscribers {
+        if p.peers[s] != 0 { p.ringer.ring(p.topic.reg, s)? }
+    }
+}
+
+/// Connects new subscribers and sends them the history. `draft` and `send` do this too, so
+/// only a publisher that is idle for long needs to call it.
+pub fn Publisher.refresh(mut p: Publisher) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    p.settle()
+    if p.past.len() > 0 { p.ring()? }
+}
+
+/// How many subscribers the publisher is connected to.
+pub fn Publisher.subscribers(p: Publisher) -> u64 {
+    let n = 0u64
+    for e in p.peers { if e != 0 { n += 1 } }
+    n
+}
+
+/// Starts a sample to fill in place, or `None` at the `max_drafts` limit. The chunk still has
+/// the bytes of an older sample, so write all of it.
+pub fn Publisher.draft(mut p: Publisher) -> Option<Draft> {
+    if p.drafts == p.topic.config.max_drafts { return .None }
+    p.settle()
+    let chunk = p.free.pop() catch { NotFound => return .None }
+    p.refs[chunk] = 1
+    p.drafts += 1
+    .Some(Draft {
+        chunk, at: chunk_at(p.topic.config, chunk), bytes: p.topic.config.payload_bytes, epoch: p.epoch,
+    })
+}
+
+/// Writes the 8 bytes at `offset` of the payload, straight into shared memory.
+pub fn Publisher.write_u64(p: Publisher, s: Draft, offset: u64, v: u64) {
+    assert s.epoch == p.epoch && offset < s.bytes
+    p.seg.store(s.at + offset, v)
+}
+
+/// Writes a whole value into the draft. See [[payload_bytes_for]] for its size.
+pub fn Publisher.write<T: bind.Pack>(p: Publisher, s: Draft, value: T) fails { Error } {
+    assert s.epoch == p.epoch
+    let bytes = encode(value)
+    if bytes.len() > s.bytes { fail .TooLarge { needed: bytes.len(), limit: s.bytes } }
+    p.seg.store_bytes(s.at, bytes)
+}
+
+/// Sends a value, and answers how many subscribers got it. The same as `draft`, `write` and
+/// `send`.
+pub fn Publisher.publish<T: bind.Pack>(mut p: Publisher, value: T) -> u64 needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let .Some(d) = p.draft() else { fail .TooManyDrafts }
+    p.write(d, value) catch { e => { p.discard(move d); fail e.clone() } }
+    p.send(move d)?
+}
+
+pub fn Publisher.discard(mut p: Publisher, move s: Draft) {
+    let chunk = p.finish(move s)
+    p.unref(chunk)
+}
+
+/// Ends a draft and answers its chunk, which keeps the draft's reference.
+priv fn Publisher.finish(mut p: Publisher, move s: Draft) -> u64 {
+    let Draft { chunk, epoch, .. } = move s
+    assert epoch == p.epoch
+    p.drafts -= 1
+    chunk
+}
+
+/// Sends the sample and answers how many subscribers got it. A subscriber whose buffer is full
+/// misses it. Only the chunk's index is sent, whatever the payload size.
+pub fn Publisher.send(mut p: Publisher, move s: Draft) -> u64 needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let chunk = p.finish(move s)
+    p.settle()
+    let got = 0u64
+    for sub in 0..p.topic.config.max_subscribers { if p.deliver(sub, chunk) { got += 1 } }
+    p.remember(chunk)
+    p.unref(chunk)
+    p.ring()?
+    got
+}
+
+priv fn Publisher.remember(mut p: Publisher, chunk: u64) {
+    let n = p.topic.config.history
+    if n == 0 { return }
+    p.refs[chunk] += 1
+    if p.past.len() < n { p.past.push(chunk); return }
+    let old = p.past[p.oldest]
+    p.past[p.oldest] = chunk
+    p.oldest = (p.oldest + 1) % n
+    p.unref(old)
+}
+
+/// Sends the sample to one subscriber only. Answers `false` when it's gone or its buffer is full.
+fn Publisher.send_to(mut p: Publisher, sub: u64, epoch: u64, move s: Draft) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let chunk = p.finish(move s)
+    p.settle()
+    let sent = sub < p.topic.config.max_subscribers && p.peers[sub] == epoch && p.deliver(sub, chunk)
+    p.unref(chunk)
+    if sent {
+        p.seg.pin.fence_seq_cst()
+        p.ringer.ring(p.topic.reg, sub)?
+    }
+    sent
+}
+
+/// Disconnects. Subscribers can still read the samples that they already have.
+pub fn Publisher.close(move p: Publisher) needs { std.sys.Fs } {
+    let Publisher { topic, seg, lock, slot, ringer, .. } = move p
+    topic.reg.vacate(.Sender, slot)
+    Segment.close(move seg)
+    Ringer.close(move ringer)
+    std.sys.Fs.Lock.release(move lock)
+    Topic.close(move topic)
+}

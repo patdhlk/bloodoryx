@@ -1,0 +1,187 @@
+/// An event service: notifiers raise numbered events, and listeners learn which were raised and
+/// how often. It carries no data.
+///
+/// Each notifier has its own row of counters, which only it writes and which never go back. A
+/// listener compares them with the values that it saw last, so events can't overflow.
+namespace bloodoryx
+
+@derive(Copy, Eq, Show)
+pub struct EventConfig {
+    /// Events are numbered from 0 up to, but not including, this.
+    events: u64 = 32,
+    max_notifiers: u64 = 4,
+    max_listeners: u64 = 8,
+}
+
+pub linear struct EventService { pub config: EventConfig, priv reg: Registry }
+
+/// An event that was raised `times` times by one notifier since the listener last saw it.
+@derive(Copy, Eq, Show)
+pub struct Event { id: u64, times: u64 }
+
+/// A row has the notifier's total, and then one counter for each event.
+priv fn row_bytes(c: EventConfig) -> u64 { round_up(8 + c.events * 8, LINE) }
+
+fn EventConfig.settings(c: EventConfig) -> [u64; 8] { [c.events, c.max_notifiers, c.max_listeners, 0, 0, 0, 0, 0] }
+fn EventConfig.from_settings(w: [u64; 8]) -> EventConfig {
+    EventConfig { events: w[0], max_notifiers: w[1], max_listeners: w[2] }
+}
+
+pub fn EventService.open_or_create(root: str, name: str, config: EventConfig) -> EventService
+    needs { std.sys.Fs } fails { Error } {
+    if !in_limit(config.events) || !in_limit(config.max_notifiers) || !in_limit(config.max_listeners) { fail .BadConfig }
+    let shape = Shape {
+        settings: config.settings(), senders: config.max_notifiers, receivers: config.max_listeners,
+        extra: config.max_notifiers * row_bytes(config),
+    }
+    let reg = Registry.open(root, .Event, name, shape)?
+    EventService { config, reg: move reg }
+}
+
+pub fn EventService.close(move e: EventService) needs { std.sys.Fs } {
+    let EventService { reg, .. } = move e
+    Registry.close(move reg)
+}
+
+/// The byte offset of a notifier's total. The counter of event `i` is at `8 + i * 8` after it.
+priv fn EventService.row(e: EventService, slot: u64) -> u64 { extra_at(e.reg.shape) + slot * row_bytes(e.config) }
+
+pub linear struct Notifier { priv service: EventService, priv lock: std.sys.Fs.Lock, priv slot: u64, priv ringer: Ringer }
+
+/// Connects a notifier. It takes over `service` and closes it with the port.
+pub fn Notifier.new(move service: EventService) -> Notifier needs { std.sys.Fs } fails { Error } {
+    errdefer EventService.close(move service)
+    let guard = service.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    let Claim { slot, epoch, lock } = service.reg.claim(.Sender)?
+    service.reg.set_epoch(.Sender, slot, epoch)
+    let n = service.config.max_listeners
+    Notifier { service: move service, lock: move lock, slot, ringer: Ringer.new(n) }
+}
+
+/// Raises event `id`, wakes the listeners that sleep, and answers how many listeners there are.
+pub fn Notifier.notify(mut n: Notifier, id: u64) -> u64
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    if id >= n.service.config.events { fail .BadEvent }
+    let row = n.service.row(n.slot)
+    let count = row + 8 + id * 8
+    n.service.reg.seg.store(count, n.service.reg.seg.load(count) + 1)
+    n.service.reg.seg.store(row, n.service.reg.seg.load(row) + 1)
+    n.service.reg.seg.pin.fence_seq_cst()
+    let live = 0u64
+    for s in 0..n.service.config.max_listeners {
+        if n.service.reg.epoch(.Receiver, s) != 0 {
+            live += 1
+            n.ringer.ring(n.service.reg, s)?
+        }
+    }
+    live
+}
+
+pub fn Notifier.close(move n: Notifier) needs { std.sys.Fs } {
+    let Notifier { service, lock, slot, ringer } = move n
+    service.reg.vacate(.Sender, slot)
+    Ringer.close(move ringer)
+    std.sys.Fs.Lock.release(move lock)
+    EventService.close(move service)
+}
+
+pub linear struct Listener {
+    priv service: EventService,
+    priv lock: std.sys.Fs.Lock,
+    priv slot: u64,
+    /// The counter of event `i` of notifier `n` when last seen, at `n * events + i`.
+    priv seen: Vec<u64>,
+    /// Each notifier's total when its row was last found to have nothing new.
+    priv totals: Vec<u64>,
+    /// Where the next search starts, so that a busy event can't starve the others.
+    priv next_notifier: u64,
+    priv next_id: u64,
+    priv bell: Bell,
+    priv ticket: u64,
+}
+
+/// Connects a listener. It takes over `service` and closes it with the port. It learns about
+/// events that are raised from now on.
+pub fn Listener.new(move service: EventService) -> Listener needs { std.sys.Fs } fails { Error } {
+    errdefer EventService.close(move service)
+    let guard = service.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    let Claim { slot, epoch, lock } = service.reg.claim(.Receiver)?
+    let c = service.config
+    let seen: Vec<u64> = []
+    let totals: Vec<u64> = []
+    for n in 0..c.max_notifiers {
+        let row = service.row(n)
+        totals.push(service.reg.seg.load(row))
+        for i in 0..c.events { seen.push(service.reg.seg.load(row + 8 + i * 8)) }
+    }
+    service.reg.set_epoch(.Receiver, slot, epoch)
+    Listener {
+        service: move service, lock: move lock, slot, seen, totals,
+        next_notifier: 0, next_id: 0, bell: Bell.new(), ticket: epoch << 32,
+    }
+}
+
+/// Finds the next raised event without taking it: its notifier, its number and its counter.
+priv fn Listener.find(mut l: Listener) -> Option<(u64, u64, u64)> {
+    let c = l.service.config
+    for k in 0..c.max_notifiers {
+        let n = (l.next_notifier + k) % c.max_notifiers
+        let row = l.service.row(n)
+        // The notifier stores the counter first, so an unchanged total means nothing to find.
+        let total = l.service.reg.seg.load(row)
+        if total == l.totals[n] { continue }
+        for j in 0..c.events {
+            let id = (l.next_id + j) % c.events
+            let count = l.service.reg.seg.load(row + 8 + id * 8)
+            if count != l.seen[n * c.events + id] { return .Some((n, id, count)) }
+        }
+        l.totals[n] = total
+    }
+    .None
+}
+
+/// The next raised event, or `None` when there is none. It never waits.
+pub fn Listener.next(mut l: Listener) -> Option<Event> {
+    let c = l.service.config
+    let .Some((n, id, count)) = l.find() else { return .None }
+    let at = n * c.events + id
+    let times = count - l.seen[at]
+    l.seen[at] = count
+    l.next_notifier = (n + 1) % c.max_notifiers
+    l.next_id = (id + 1) % c.events
+    .Some(Event { id, times })
+}
+
+/// Includes this port in the set's next wait only, and answers whether it already has something
+/// to receive. See [[WaitSet]].
+pub fn Listener.watch(mut l: Listener, mut set: WaitSet) -> bool needs { std.sys.Unix, std.sys.Poll } fails { Error } {
+    set.bell.arm(l.service.reg, l.slot, mut l.ticket)?
+    set.include(l.find() is .Some)
+}
+
+/// Sleeps until an event is raised, and answers `None` if the timeout passes first. A timeout of
+/// `None` waits for as long as it takes.
+pub fn Listener.wait(mut l: Listener, timeout: Option<std.time.Duration>) -> Option<Event>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    if l.next() is .Some(e) { return .Some(e) }
+    let end = Deadline.after(timeout)
+    while true {
+        l.bell.arm(l.service.reg, l.slot, mut l.ticket)?
+        let found = l.next()
+        if found is .None && !end.passed() { let _ = l.bell.sleep(end.left())? }
+        l.service.reg.set_ticket(l.slot, 0)
+        if found is .Some(e) { return .Some(e) }
+        if end.passed() { return l.next() }
+    }
+    .None
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.sys.Poll } {
+    let Listener { service, lock, slot, bell, .. } = move l
+    service.reg.vacate(.Receiver, slot)
+    Bell.close(move bell)
+    std.sys.Fs.Lock.release(move lock)
+    EventService.close(move service)
+}

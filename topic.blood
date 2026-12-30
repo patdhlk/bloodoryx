@@ -1,0 +1,74 @@
+/// A publish-subscribe service: publishers send samples of one size to every subscriber.
+namespace bloodoryx
+
+@derive(Copy, Eq, Show)
+pub struct TopicConfig {
+    /// Size of a payload, a multiple of 8.
+    payload_bytes: u64 = 64,
+    max_publishers: u64 = 2,
+    max_subscribers: u64 = 8,
+    /// Samples that can wait for each subscriber.
+    buffer: u64 = 4,
+    /// Samples that a subscriber can hold at once from each publisher.
+    max_held: u64 = 2,
+    /// Drafts that a publisher can have at once.
+    max_drafts: u64 = 2,
+    /// Past samples that a new subscriber gets from each publisher. Must be below `buffer`.
+    history: u64 = 0,
+    /// Your number for what the payload means. Raise it when a type that you send changes, and
+    /// programs with the old type can't open the topic any more.
+    format: u64 = 0,
+}
+
+pub linear struct Topic {
+    pub config: TopicConfig,
+    reg: Registry,
+}
+
+/// Chunks in a publisher's segment. Every subscriber can fill its buffer and hold its maximum
+/// while the publisher still has its history and drafts, so a draft within the limit always
+/// finds a chunk.
+fn TopicConfig.chunks(c: TopicConfig) -> u64 {
+    c.max_subscribers * (c.buffer + c.max_held) + c.history + c.max_drafts
+}
+
+fn TopicConfig.settings(c: TopicConfig) -> [u64; 8] {
+    [c.payload_bytes, c.max_publishers, c.max_subscribers, c.buffer, c.max_held, c.max_drafts, c.history, c.format]
+}
+
+fn TopicConfig.from_settings(w: [u64; 8]) -> TopicConfig {
+    TopicConfig {
+        payload_bytes: w[0], max_publishers: w[1], max_subscribers: w[2], buffer: w[3],
+        max_held: w[4], max_drafts: w[5], history: w[6], format: w[7],
+    }
+}
+
+fn in_limit(n: u64) -> bool { n > 0 && n <= 1024 }
+fn payload_ok(n: u64) -> bool { n > 0 && n % 8 == 0 && n <= 0x4000_0000 }
+
+fn TopicConfig.is_valid(c: TopicConfig) -> bool {
+    payload_ok(c.payload_bytes) && in_limit(c.max_publishers) && in_limit(c.max_subscribers)
+        && in_limit(c.buffer) && in_limit(c.max_held) && in_limit(c.max_drafts) && c.history < c.buffer
+}
+
+/// Opens the topic `name` in directory `root`, creating it if needed. Use a memory-backed
+/// directory such as `/dev/shm`.
+pub fn Topic.open_or_create(root: str, name: str, config: TopicConfig) -> Topic
+    needs { std.sys.Fs } fails { Error } {
+    Topic.open(root, .Topic, name, config)?
+}
+
+fn Topic.open(root: str, kind: Kind, name: str, config: TopicConfig) -> Topic
+    needs { std.sys.Fs } fails { Error } {
+    if !config.is_valid() { fail .BadConfig }
+    let shape = Shape {
+        settings: config.settings(), senders: config.max_publishers, receivers: config.max_subscribers, extra: 0,
+    }
+    let reg = Registry.open(root, kind, name, shape)?
+    Topic { config, reg: move reg }
+}
+
+pub fn Topic.close(move t: Topic) needs { std.sys.Fs } {
+    let Topic { reg, .. } = move t
+    Registry.close(move reg)
+}

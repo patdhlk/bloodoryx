@@ -1,0 +1,187 @@
+namespace bloodoryx
+
+priv fn open(root: str, c: TopicConfig) -> Topic needs { std.sys.Fs } fails { Error } {
+    Topic.open_or_create(root, "camera/front", c)?
+}
+
+priv fn send(mut p: Publisher, v: u64) -> u64 needs { std.sys.Host } fails { Error } {
+    let .Some(s) = p.draft() else { return 999 }
+    p.write_u64(s, 0, v)
+    p.write_u64(s, 56, v * 3)
+    p.send(move s)?
+}
+
+priv fn take(mut s: Subscriber) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(x) = s.receive()? else { return 0 }
+    let v = s.read_u64(x, 0)
+    let whole = s.read_u64(x, 56) == v * 3
+    s.release(move x)
+    if whole { v } else { 999 }
+}
+
+test "every subscriber gets samples in order" {
+    provide { std.sys.Host } { std.test.with_temp_dir("order") { root =>
+        let p = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let a = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move a)
+        let b = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move b)
+        assert take(mut a)? == 0
+        for v in 1..500u64 {
+            assert send(mut p, v)? == 2
+            if v % 3 == 0 {
+                for w in v - 2..v + 1 { assert take(mut a)? == w; assert take(mut b)? == w }
+            }
+        }
+    }? }
+}
+
+test "a full buffer drops the newest sample and doesn't exhaust the chunks" {
+    provide { std.sys.Host } { std.test.with_temp_dir("full") { root =>
+        let p = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let a = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move a)
+        for v in 1..5u64 { assert send(mut p, v)? == 1 }
+        for v in 5..300u64 { assert send(mut p, v)? == 0 }
+        for v in 1..5u64 { assert take(mut a)? == v }
+        assert take(mut a)? == 0
+        assert send(mut p, 7)? == 1
+        assert take(mut a)? == 7
+    }? }
+}
+
+test "drafts and held samples have limits" {
+    provide { std.sys.Host } { std.test.with_temp_dir("limits") { root =>
+        let p = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let a = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move a)
+        let .Some(l1) = p.draft() else { assert false; return }
+        let .Some(l2) = p.draft() else { p.discard(move l1); assert false; return }
+        let third = p.draft()
+        if move third is .Some(l3) { p.discard(move l3); assert false }
+        p.discard(move l1)
+        p.discard(move l2)
+        for v in 1..4u64 { assert send(mut p, v)? == 1 }
+        let .Some(x) = a.receive()? else { assert false; return }
+        defer a.release(move x)
+        let .Some(y) = a.receive()? else { assert false; return }
+        let refused = false
+        let z = a.receive() catch { e => { refused = e is .TooManyHeld; Option<Sample>.None } }
+        if move z is .Some(w) { a.release(move w) }
+        assert refused
+        // A sent sample doesn't change while a subscriber holds it.
+        for v in 50..90u64 { let _ = (send(mut p, v) ?? 0u64) }
+        assert a.read_u64(x, 0) == 1 && a.read_u64(y, 0) == 2
+        a.release(move y)
+        assert take(mut a)? == 3
+    }? }
+}
+
+test "samples outlive their publisher, and a new publisher takes the slot" {
+    let c = TopicConfig { max_publishers: 1 }
+    provide { std.sys.Host } { std.test.with_temp_dir("pubgone") { root =>
+        let a = Subscriber.new(open(root, c)?)?
+        defer Subscriber.close(move a)
+        let p = Publisher.new(open(root, c)?)?
+        assert (take(mut a) ?? 999u64) == 0
+        assert (send(mut p, 11) ?? 0u64) == 1
+        assert (send(mut p, 12) ?? 0u64) == 1
+        Publisher.close(move p)
+        let q = Publisher.new(open(root, c)?)?
+        defer Publisher.close(move q)
+        assert send(mut q, 21)? == 1
+        let .Some(x) = a.receive()? else { assert false; return }
+        assert (take(mut a) ?? 999u64) == 12
+        assert a.read_u64(x, 0) == 11
+        a.release(move x)
+        assert take(mut a)? == 21
+    }? }
+}
+
+test "a closed subscriber's chunks come back, and its slot starts empty" {
+    let c = TopicConfig { max_subscribers: 1 }
+    provide { std.sys.Host } { std.test.with_temp_dir("subgone") { root =>
+        let p = Publisher.new(open(root, c)?)?
+        defer Publisher.close(move p)
+        for round in 1..200u64 {
+            let a = Subscriber.new(open(root, c)?)?
+            defer Subscriber.close(move a)
+            assert send(mut p, round)? == 1
+            assert send(mut p, round + 1000)? == 1
+            assert take(mut a)? == round
+        }
+        p.refresh()?
+        let all_free = p.free.len() == c.chunks()
+        assert all_free
+    }? }
+}
+
+test "two publishers reach one subscriber" {
+    provide { std.sys.Host } { std.test.with_temp_dir("mpub") { root =>
+        let p = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let q = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move q)
+        let a = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move a)
+        assert send(mut p, 1)? == 1 && send(mut p, 2)? == 1 && send(mut q, 10)? == 1
+        let sum = 0u64
+        for _ in 0..3u64 { sum += take(mut a)? }
+        assert sum == 13
+    }? }
+}
+
+priv fn refusal(root: str, name: str, c: TopicConfig) -> Option<Error> needs { std.sys.Fs } {
+    match try Topic.open_or_create(root, name, c) {
+        .Ok(s) => { Topic.close(move s); .None }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "bad and mismatched settings are refused" {
+    provide { std.sys.Host } { std.test.with_temp_dir("config") { root =>
+        assert refusal(root, "", TopicConfig {}) == .Some(.BadName)
+        assert refusal(root, "x", TopicConfig { payload_bytes: 12 }) == .Some(.BadConfig)
+        assert refusal(root, "x", TopicConfig { buffer: 0 }) == .Some(.BadConfig)
+        assert refusal(root, "x", TopicConfig {}) == .None
+        assert refusal(root, "x", TopicConfig { buffer: 5 }) == .Some(.Incompatible)
+    }? }
+}
+
+test "a late subscriber gets the history, then new samples" {
+    let c = TopicConfig { history: 3 }
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-history") { root =>
+        let p = Publisher.new(open(root, c)?)?
+        defer Publisher.close(move p)
+        for v in 1..500u64 { assert send(mut p, v)? == 0 }
+        let a = Subscriber.new(open(root, c)?)?
+        defer Subscriber.close(move a)
+        p.refresh()?
+        assert send(mut p, 500)? == 1
+        for v in 497..501u64 { assert take(mut a)? == v }
+        assert take(mut a)? == 0
+        let q = Publisher.new(open(root, c)?)?
+        defer Publisher.close(move q)
+        assert take(mut a)? == 0
+    }? }
+}
+
+test "waiting times out, and returns at once when a sample is there" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-wait") { root =>
+        let p = Publisher.new(open(root, TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let a = Subscriber.new(open(root, TopicConfig {})?)?
+        defer Subscriber.close(move a)
+        let start = std.perf.now_ns()
+        assert !a.wait(.Some(std.time.millis(30)))?
+        let took = std.perf.now_ns() - start
+        assert took >= 29_000_000 && took < 2_000_000_000
+        assert send(mut p, 5)? == 1
+        assert a.wait(.None)?
+        assert take(mut a)? == 5
+        assert !a.wait(.Some(std.time.millis(0)))?
+    }? }
+}

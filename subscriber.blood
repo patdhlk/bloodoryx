@@ -1,0 +1,197 @@
+/// The receiving port. It maps each publisher's segment and reads samples in place.
+namespace bloodoryx
+
+/// The mapping of one publisher's segment.
+priv linear struct Link { epoch: u64, seg: Segment }
+
+pub linear struct Subscriber {
+    priv topic: Topic,
+    priv lock: std.sys.Fs.Lock,
+    slot: u64,
+    epoch: u64,
+    /// One entry for each publisher slot.
+    priv links: Vec<Option<Link>>,
+    /// Samples held from each publisher slot.
+    priv holding: Vec<u64>,
+    /// Publisher slot to poll first, so that a busy publisher can't starve the others.
+    priv next: u64,
+    priv bell: Bell,
+    priv ticket: u64,
+}
+
+/// A received sample. The compiler refuses code that doesn't release it.
+pub linear struct Sample { from: u64, epoch: u64, chunk: u64, at: u64, bytes: u64 }
+
+/// Connects a subscriber. It takes over `topic` and closes it with the port. It receives samples
+/// sent after the publisher noticed it, which happens at the publisher's next call.
+pub fn Subscriber.new(move topic: Topic) -> Subscriber needs { std.sys.Fs } fails { Error } {
+    errdefer Topic.close(move topic)
+    let guard = topic.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    let Claim { slot, epoch, lock } = topic.reg.claim(.Receiver)?
+    topic.reg.set_epoch(.Receiver, slot, epoch)
+    let links = Vec.new_linear<Option<Link>>()
+    let n = topic.config.max_publishers
+    for _ in 0..n { links.push_linear(.None) }
+    Subscriber { topic: move topic, lock: move lock, slot, epoch, links: move links, holding: Vec.filled(n, 0), next: 0, bell: Bell.new(), ticket: epoch << 32 }
+}
+
+/// Closes the link to a publisher that is gone, and maps the slot's current publisher.
+priv fn Subscriber.relink(mut s: Subscriber, from: u64, now: u64) needs { std.sys.Fs } fails { Error } {
+    if std.mem.replace(mut s.links[from], .None) is .Some(old) { Link.close(move old) }
+    if now == 0 { return }
+    let seg = Segment.open(data_path(s.topic.reg.base, from, now)) catch {
+        // The publisher closed between the two steps.
+        e => { if e.kind is .NotFound { return }; fail io(e) }
+    }
+    let none = std.mem.replace(mut s.links[from], .Some(Link { epoch: now, seg: move seg }))
+    if move none is .Some(old) { Link.close(move old) }
+}
+
+priv fn Link.close(move l: Link) {
+    let Link { seg, .. } = move l
+    Segment.close(move seg)
+}
+
+/// The epoch of the publisher that a slot is linked to, or 0.
+priv fn Subscriber.linked(s: Subscriber, from: u64) -> u64 {
+    if s.links[from] is .Some(l) { l.epoch } else { 0 }
+}
+
+priv fn Subscriber.pop(s: Subscriber, from: u64) -> Option<u64> {
+    let conn = connection(s.topic.config, s.slot)
+    let me = s.epoch
+    if s.links[from] is .Some(l) {
+        // Until the publisher acknowledges this port, the queues may hold an older port's data.
+        if l.seg.load(conn.ack) != me { return .None }
+        return conn.sent.pop(l.seg.pin)
+    }
+    .None
+}
+
+/// The next sample, or `None` when there is none. It never waits. Fails `TooManyHeld` when
+/// the only publishers left to read from are at the `max_held` limit.
+pub fn Subscriber.receive(mut s: Subscriber) -> Option<Sample> needs { std.sys.Fs } fails { Error } {
+    let c = s.topic.config
+    let at_limit = false
+    for k in 0..c.max_publishers {
+        let from = (s.next + k) % c.max_publishers
+        // Read this before the queue: once a publisher is seen as gone, its queue is final.
+        let now = s.topic.reg.epoch(.Sender, from)
+        if s.holding[from] == c.max_held { at_limit = true; continue }
+        let got = s.pop(from)
+        if got is .None && s.linked(from) != now && s.holding[from] == 0 {
+            s.relink(from, now)?
+            got = s.pop(from)
+        }
+        if got is .Some(chunk) {
+            if chunk >= c.chunks() { fail .Corrupt }
+            s.holding[from] += 1
+            s.next = (from + 1) % c.max_publishers
+            return .Some(Sample { from, epoch: s.linked(from), chunk, at: chunk_at(c, chunk), bytes: c.payload_bytes })
+        }
+    }
+    if at_limit { fail .TooManyHeld }
+    .None
+}
+
+/// Whether `receive` has something to look at.
+priv fn Subscriber.ready(mut s: Subscriber) -> bool needs { std.sys.Fs } fails { Error } {
+    for from in 0..s.topic.config.max_publishers {
+        let now = s.topic.reg.epoch(.Sender, from)
+        if s.waiting(from) { return true }
+        if s.linked(from) != now && s.holding[from] == 0 {
+            s.relink(from, now)?
+            if s.waiting(from) { return true }
+        }
+    }
+    false
+}
+
+priv fn Subscriber.waiting(s: Subscriber, from: u64) -> bool {
+    let conn = connection(s.topic.config, s.slot)
+    if s.links[from] is .Some(l) {
+        l.seg.load(conn.ack) == s.epoch && !conn.sent.is_empty(l.seg.pin)
+    } else { false }
+}
+
+/// Sleeps until a sample arrives, and answers `false` if the timeout passes first. `None` waits
+/// for as long as it takes.
+pub fn Subscriber.wait(mut s: Subscriber, timeout: Option<std.time.Duration>) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.ready()? { return true }
+    let end = Deadline.after(timeout)
+    while true {
+        s.bell.arm(s.topic.reg, s.slot, mut s.ticket)?
+        let found = s.ready()?
+        if !found && !end.passed() { let _ = s.bell.sleep(end.left())? }
+        s.topic.reg.set_ticket(s.slot, 0)
+        if found { return true }
+        if end.passed() { return s.ready()? }
+    }
+    false
+}
+
+/// Includes this port in the set's next wait only, and answers whether it already has something
+/// to receive. See [[WaitSet]].
+pub fn Subscriber.watch(mut s: Subscriber, mut set: WaitSet) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Poll } fails { Error } {
+    set.bell.arm(s.topic.reg, s.slot, mut s.ticket)?
+    set.include(s.ready()?)
+}
+
+/// Reads the 8 bytes at `offset` of the payload, straight from shared memory.
+pub fn Subscriber.read_u64(s: Subscriber, x: Sample, offset: u64) -> u64 {
+    assert offset < x.bytes
+    if s.links[x.from] is .Some(l) {
+        assert l.epoch == x.epoch
+        return l.seg.load(x.at + offset)
+    }
+    assert false
+    0
+}
+
+/// Reads the payload as a value. It's a copy, so it stays valid after `release`.
+pub fn Subscriber.read<T: bind.Pack>(s: Subscriber, x: Sample) -> T fails { Error } {
+    s.read_at<T>(x.from, x.epoch, x.at, x.bytes)?
+}
+
+fn Subscriber.read_at<T: bind.Pack>(s: Subscriber, from: u64, epoch: u64, at: u64, bytes: u64) -> T fails { Error } {
+    if s.links[from] is .Some(l) {
+        assert l.epoch == epoch
+        return decode<T>(l.seg, at, bytes)?
+    }
+    assert false
+    fail .Corrupt
+}
+
+/// Receives the next value, or `None` when there is none. The same as `receive`, `read` and
+/// `release`. A payload of another type is released too, so the next call moves on.
+pub fn Subscriber.take<T: bind.Pack>(mut s: Subscriber) -> Option<T> needs { std.sys.Fs } fails { Error } {
+    let .Some(x) = s.receive()? else { return .None }
+    let got = try s.read<T>(x)
+    s.release(move x)
+    match move got { .Ok(v) => .Some(v), .Err(e) => fail e.clone() }
+}
+
+/// Gives the chunk back to its publisher.
+pub fn Subscriber.release(mut s: Subscriber, move x: Sample) {
+    let Sample { from, epoch, chunk, .. } = move x
+    assert s.linked(from) == epoch && s.holding[from] > 0
+    s.holding[from] -= 1
+    let conn = connection(s.topic.config, s.slot)
+    if s.links[from] is .Some(l) {
+        // The queue has room for every chunk that this subscriber can hold.
+        let returned = conn.returned.push(l.seg.pin, chunk)
+        assert returned
+    }
+}
+
+/// Disconnects. Publishers take back everything that this subscriber had.
+pub fn Subscriber.close(move s: Subscriber) needs { std.sys.Fs, std.sys.Poll } {
+    let Subscriber { topic, lock, slot, links, bell, .. } = move s
+    topic.reg.vacate(.Receiver, slot)
+    links.drain_with() { move l => if move l is .Some(link) { Link.close(move link) } }
+    Bell.close(move bell)
+    std.sys.Fs.Lock.release(move lock)
+    Topic.close(move topic)
+}

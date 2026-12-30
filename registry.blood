@@ -1,0 +1,250 @@
+/// The registry behind each service: its settings and its connected ports, in one small segment.
+///
+/// Ports are added and removed under a file lock. Sending and receiving only read the registry.
+/// Each port also holds its own file lock for as long as it lives. The kernel drops that lock
+/// when a process dies, which is how other processes tell a dead port from a live one.
+namespace bloodoryx
+
+priv const MAGIC: u64 = 0x31_78_79_72_6f_64_6c_62
+priv const VERSION: u64 = 3
+
+// Layout, in bytes.
+priv const VERSION_AT: u64 = 8
+priv const EPOCH_AT: u64 = 16
+priv const SENDERS_AT: u64 = 24
+priv const RECEIVERS_AT: u64 = 32
+priv const SETTINGS_AT: u64 = 64
+priv const SLOTS_AT: u64 = 128
+// Within a slot.
+priv const TICKET_AT: u64 = 8
+priv const BELL_AT: u64 = 16
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The name is empty or longer than 100 bytes.
+    BadName,
+    /// A limit is out of range, or a payload size isn't a multiple of 8.
+    BadConfig,
+    /// The service exists with other settings.
+    Incompatible,
+    /// Shared memory holds something that this version can't read.
+    Corrupt,
+    /// The service already has its maximum number of these ports.
+    TooManyPorts,
+    /// The receiver already holds `max_held` samples.
+    TooManyHeld,
+    /// The port already has its maximum number of drafts.
+    TooManyDrafts,
+    /// The value needs a payload of `needed` bytes, and the service has only `limit`.
+    TooLarge { needed: u64, limit: u64 },
+    /// The payload isn't a value of the type that was asked for.
+    WrongType,
+    /// The event's number isn't below the service's `events`.
+    BadEvent,
+    /// The ports of a [[WaitSet]] aren't all in the same root directory.
+    OtherRoot,
+    /// Nothing was watched since the last wait, and there is no timeout, so it would never end.
+    NothingWatched,
+    /// The data was sent, but a sleeping receiver couldn't be woken. It sees the data when it
+    /// next looks.
+    NotWoken { error: std.sys.IoError },
+    Io { error: std.sys.IoError },
+}
+
+fn io(e: std.sys.IoError) -> Error { .Io(e.clone()) }
+
+/// What a service is for. It's part of the file name, so each kind has its own names.
+@derive(Copy, Eq)
+enum Kind { Topic, Event, Requests, Responses }
+
+fn Kind.tag(k: Kind) -> str {
+    match k { .Topic => "topic", .Event => "event", .Requests => "req", .Responses => "res" }
+}
+
+/// Senders are publishers and notifiers. Receivers are subscribers and listeners.
+@derive(Copy, Eq)
+enum Side { Sender, Receiver }
+
+/// The fixed part of a registry.
+@derive(Copy, Eq)
+struct Shape {
+    settings: [u64; 8],
+    senders: u64,
+    receivers: u64,
+    /// Bytes after the slots, for the kind's own use.
+    extra: u64,
+}
+
+linear struct Registry {
+    root: str,
+    base: str,
+    shape: Shape,
+    seg: Segment,
+    /// Shared lock that keeps [[clean]] from deleting a service in use.
+    user: std.sys.Fs.Lock,
+}
+
+fn base_path(root: str, kind: Kind, name: str) -> str {
+    std.path.join(root, "bloodoryx_${kind.tag()}_${std.enc.hex_str(name)}")
+}
+
+priv fn slots(s: Shape) -> u64 { s.senders + s.receivers }
+fn extra_at(s: Shape) -> u64 { SLOTS_AT + slots(s) * LINE }
+
+fn Registry.open(root: str, kind: Kind, name: str, shape: Shape) -> Registry
+    needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() || name.len() > 100 { fail .BadName }
+    let base = base_path(root, kind, name)
+    let lock = std.sys.Fs.lock_path(base) catch { e => fail io(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let exists = std.sys.Fs.exists(base) catch { e => fail io(e) }
+    if !exists { create(base, shape)? }
+    let r = attach(root, base)?
+    if r.shape.settings != shape.settings || r.shape.extra != shape.extra {
+        Registry.close(move r)
+        fail .Incompatible
+    }
+    r
+}
+
+/// Opens an existing registry. The caller holds its lock.
+fn attach(root: str, base: str) -> Registry needs { std.sys.Fs } fails { Error } {
+    let user = std.sys.Fs.lock_path("$base.user", .Shared) catch { e => fail io(e) }
+    errdefer std.sys.Fs.Lock.release(move user)
+    let seg = Segment.open(base) catch { e => fail io(e) }
+    errdefer Segment.close(move seg)
+    if seg.load(0) != MAGIC || seg.load(VERSION_AT) != VERSION { fail .Corrupt }
+    let shape = Shape { settings: [0; 8], senders: seg.load(SENDERS_AT), receivers: seg.load(RECEIVERS_AT), extra: 0 }
+    if shape.senders > 1024 || shape.receivers > 1024 || seg.pin.len() < extra_at(shape) { fail .Corrupt }
+    shape.extra = seg.pin.len() - extra_at(shape)
+    for i in 0..8u64 { shape.settings[i] = seg.load(SETTINGS_AT + i * 8) }
+    Registry { root: root.clone(), base: base.clone(), shape, seg: move seg, user: move user }
+}
+
+/// Builds the registry under a temporary name, so a crash can't leave a half-written one.
+priv fn create(base: str, shape: Shape) needs { std.sys.Fs } fails { Error } {
+    let temp = "$base.new"
+    std.sys.Fs.remove(temp) ?? ()
+    let seg = Segment.create(temp, extra_at(shape) + shape.extra) catch { e => fail io(e) }
+    for i in 0..8u64 { seg.store(SETTINGS_AT + i * 8, shape.settings[i]) }
+    seg.store(SENDERS_AT, shape.senders)
+    seg.store(RECEIVERS_AT, shape.receivers)
+    seg.store(VERSION_AT, VERSION)
+    seg.store(0, MAGIC)
+    Segment.close(move seg)
+    std.sys.Fs.rename(temp, base) catch { e => fail io(e) }
+}
+
+fn Registry.close(move r: Registry) needs { std.sys.Fs } {
+    let Registry { seg, user, .. } = move r
+    Segment.close(move seg)
+    std.sys.Fs.Lock.release(move user)
+}
+
+fn Registry.count(r: Registry, side: Side) -> u64 {
+    if side is .Sender { r.shape.senders } else { r.shape.receivers }
+}
+
+priv fn Registry.slot_at(r: Registry, side: Side, slot: u64) -> u64 {
+    SLOTS_AT + LINE * (if side is .Sender { slot } else { r.shape.senders + slot })
+}
+
+/// The epoch of the port in a slot, or 0 when the slot is empty. An epoch is never reused.
+fn Registry.epoch(r: Registry, side: Side, slot: u64) -> u64 { r.seg.load(r.slot_at(side, slot)) }
+fn Registry.set_epoch(r: Registry, side: Side, slot: u64, epoch: u64) { r.seg.store(r.slot_at(side, slot), epoch) }
+
+/// The ticket of the receiver sleeping in a slot, or 0 when it's awake. See [[Bell]].
+fn Registry.ticket(r: Registry, slot: u64) -> u64 { r.seg.load(r.slot_at(.Receiver, slot) + TICKET_AT) }
+fn Registry.set_ticket(r: Registry, slot: u64, t: u64) { r.seg.store(r.slot_at(.Receiver, slot) + TICKET_AT, t) }
+
+/// The bell that wakes the receiver in a slot.
+fn Registry.bell(r: Registry, slot: u64) -> u64 { r.seg.load(r.slot_at(.Receiver, slot) + BELL_AT) }
+fn Registry.set_bell(r: Registry, slot: u64, id: u64) { r.seg.store(r.slot_at(.Receiver, slot) + BELL_AT, id) }
+
+fn Registry.live(r: Registry, side: Side) -> u64 {
+    let n = 0u64
+    for slot in 0..r.count(side) { if r.epoch(side, slot) != 0 { n += 1 } }
+    n
+}
+
+priv fn port_path(base: str, side: Side, slot: u64) -> str {
+    if side is .Sender { "$base.tx$slot" } else { "$base.rx$slot" }
+}
+
+fn data_path(base: str, slot: u64, epoch: u64) -> str { "$base.tx$slot.$epoch" }
+
+/// Locks the registry for changes to its ports.
+fn Registry.guard(r: Registry) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.lock_path(r.base) catch { e => fail io(e) }
+}
+
+/// Removes ports whose process died. The caller holds the guard.
+fn Registry.reap(r: Registry) needs { std.sys.Fs } fails { Error } {
+    for side in [Side.Sender, Side.Receiver] {
+        for slot in 0..r.count(side) {
+            if r.epoch(side, slot) == 0 { continue }
+            let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
+            if move got is .Some(lock) {
+                // The process is dead, and its bells with it.
+                if side is .Receiver { std.sys.Fs.remove(bell_path(r.root, r.bell(slot))) ?? () }
+                r.vacate(side, slot)
+                std.sys.Fs.Lock.release(move lock)
+            }
+        }
+    }
+}
+
+/// Empties a slot and deletes its port's files. The caller holds the port's lock.
+fn Registry.vacate(r: Registry, side: Side, slot: u64) needs { std.sys.Fs } {
+    let epoch = r.epoch(side, slot)
+    if epoch == 0 { return }
+    r.set_epoch(side, slot, 0)
+    if side is .Sender {
+        std.sys.Fs.remove(data_path(r.base, slot, epoch)) ?? ()
+    } else {
+        r.set_ticket(slot, 0)
+        r.set_bell(slot, 0)
+    }
+}
+
+/// A slot that a port owns until it releases `lock`.
+linear struct Claim { slot: u64, epoch: u64, lock: std.sys.Fs.Lock }
+
+/// Claims an empty slot. The caller holds the guard, and publishes the epoch once it's ready.
+fn Registry.claim(r: Registry, side: Side) -> Claim needs { std.sys.Fs } fails { Error } {
+    r.reap()?
+    for slot in 0..r.count(side) {
+        if r.epoch(side, slot) != 0 { continue }
+        let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
+        if move got is .Some(lock) {
+            let epoch = r.seg.load(EPOCH_AT) + 1
+            r.seg.store(EPOCH_AT, epoch)
+            return Claim { slot, epoch, lock: move lock }
+        }
+    }
+    fail .TooManyPorts
+}
+
+/// Deletes a service that no process has open, and answers whether it did. The caller holds the
+/// registry's lock file, which stays because another process may be waiting for it.
+fn delete_unused(root: str, base: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let r = attach(root, base)?
+    let ran = try r.reap()
+    let shape = r.shape
+    Registry.close(move r)
+    if ran is .Err(e) { fail e.clone() }
+    let got = std.sys.Fs.try_lock_path("$base.user") catch { e => fail io(e) }
+    let .Some(user) = move got else { return false }
+    defer std.sys.Fs.Lock.release(move user)
+    std.sys.Fs.remove(base) catch { e => fail io(e) }
+    for i in 0..shape.senders { remove_lock(port_path(base, .Sender, i)) }
+    for i in 0..shape.receivers { remove_lock(port_path(base, .Receiver, i)) }
+    remove_lock("$base.user")
+    true
+}
+
+priv fn remove_lock(path: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "."
+    let leaf = std.path.file_name(path) ?? ""
+    std.sys.Fs.remove(std.path.join(dir, ".$leaf.lock")) ?? ()
+}

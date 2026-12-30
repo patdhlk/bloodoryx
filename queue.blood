@@ -1,0 +1,58 @@
+/// Lock-free queue of `u64` values in shared memory, for one producer and one consumer.
+///
+/// Same algorithm as iceoryx2's `IndexQueue`: both positions only grow, the producer alone
+/// writes `write` and the consumer alone writes `read`. Acquire loads and release stores are
+/// enough, so it needs no compare-and-swap.
+namespace bloodoryx
+
+/// Size of a cache line. The two positions sit on separate lines so that they don't contend.
+const LINE: u64 = 64
+priv const READ_AT: u64 = 64
+priv const CELLS_AT: u64 = 128
+
+/// Where a queue lives in a segment. The queue itself is in shared memory.
+@derive(Copy, Eq)
+pub struct Queue { priv base: u64, priv cap: u64 }
+
+pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+pub fn Queue.bytes(cap: u64) -> u64 { CELLS_AT + round_up(cap * 8, LINE) }
+
+/// A queue of `cap` values at byte `base`, which must be a multiple of 8.
+pub fn Queue.at(base: u64, cap: u64) -> Queue requires cap > 0 && base % 8 == 0 { Queue { base, cap } }
+
+/// Empties the queue. Only call it while no other port uses the queue.
+pub fn Queue.reset(q: Queue, p: std.SharedRwPin) {
+    put(p, q.base, 0)
+    put(p, q.base + READ_AT, 0)
+}
+
+/// Producer only. Answers `false` when the queue is full.
+pub fn Queue.push(q: Queue, p: std.SharedRwPin, v: u64) -> bool {
+    let w = p.load_u64_le(q.base)
+    if w - p.load_u64_le(q.base + READ_AT) >= q.cap { return false }
+    put(p, q.base + CELLS_AT + w % q.cap * 8, v)
+    put(p, q.base, w + 1)
+    true
+}
+
+/// Consumer only.
+pub fn Queue.pop(q: Queue, p: std.SharedRwPin) -> Option<u64> {
+    let r = p.load_u64_le(q.base + READ_AT)
+    if r == p.load_u64_le(q.base) { return .None }
+    let v = p.load_u64_le(q.base + CELLS_AT + r % q.cap * 8)
+    put(p, q.base + READ_AT, r + 1)
+    .Some(v)
+}
+
+/// Consumer only.
+pub fn Queue.is_empty(q: Queue, p: std.SharedRwPin) -> bool {
+    p.load_u64_le(q.base + READ_AT) == p.load_u64_le(q.base)
+}
+
+/// A store that must be in range. `store_u64_le` answers `false` instead of trapping, and a
+/// lost store would corrupt the protocol silently.
+pub fn put(p: std.SharedRwPin, at: u64, v: u64) {
+    let stored = p.store_u64_le(at, v)
+    assert stored
+}

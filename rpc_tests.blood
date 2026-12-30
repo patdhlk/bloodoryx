@@ -1,0 +1,77 @@
+namespace bloodoryx
+
+priv fn rpc(root: str) -> Rpc needs { std.sys.Fs } fails { Error } {
+    Rpc.open_or_create(root, "add", RpcConfig { request_bytes: 16, response_bytes: 8 })?
+}
+
+priv fn ask(mut c: Client, a: u64, b: u64) -> Sent needs { std.sys.Host } fails { Error } {
+    let .Some(d) = c.draft() else { return Sent { id: 0, servers: 0 } }
+    c.write_u64(d, 0, a)
+    c.write_u64(d, 8, b)
+    c.send(move d)?
+}
+
+/// Answers one request with the sum of its two numbers.
+priv fn serve(mut s: Server) -> bool needs { std.sys.Host } fails { Error } {
+    let .Some(q) = s.receive()? else { return false }
+    let .Some(d) = s.draft() else { s.drop_request(move q); return false }
+    s.write_u64(d, 0, s.read_u64(q, 0) + s.read_u64(q, 8))
+    s.reply(move q, move d)?
+}
+
+/// The next response as its id, value and `last` flag.
+priv fn answer(mut c: Client) -> Option<(u64, u64, bool)> needs { std.sys.Host } fails { Error } {
+    let .Some(r) = c.receive()? else { return .None }
+    let got = (r.id, c.read_u64(r, 0), r.last)
+    c.release(move r)
+    .Some(got)
+}
+
+test "each client gets the answers to its own requests" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-rpc") { root =>
+        let a = Client.new(rpc(root)?)?
+        defer Client.close(move a)
+        assert ask(mut a, 1, 1)?.servers == 0
+        let s = Server.new(rpc(root)?)?
+        defer Server.close(move s)
+        let b = Client.new(rpc(root)?)?
+        defer Client.close(move b)
+        for i in 0..300u64 {
+            let x = ask(mut a, i, 1)?
+            let y = ask(mut b, i, 1000)?
+            assert x.servers == 1 && y.servers == 1
+            assert serve(mut s)? && serve(mut s)? && !serve(mut s)?
+            assert answer(mut a)? == .Some((x.id, i + 1, true))
+            assert answer(mut b)? == .Some((y.id, i + 1000, true))
+            assert answer(mut a)? == .None && answer(mut b)? == .None
+        }
+        assert a.servers()? == 1
+    }? }
+}
+
+test "a server can stream, and notices that a client is gone" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-stream") { root =>
+        let s = Server.new(rpc(root)?)?
+        defer Server.close(move s)
+        let a = Client.new(rpc(root)?)?
+        let sent = try ask(mut a, 5, 6)
+        let q = s.receive() catch { e => { Client.close(move a); fail e.clone() } }
+        let .Some(req) = move q else { Client.close(move a); assert false; return }
+        let results: Vec<bool> = []
+        for i in 0..3u64 {
+            if s.draft() is .Some(d) {
+                s.write_u64(d, 0, i)
+                results.push(s.stream(req, move d) ?? false)
+            }
+        }
+        let first = answer(mut a) ?? .None
+        let second = answer(mut a) ?? .None
+        Client.close(move a)
+        let after = true
+        if s.draft() is .Some(d) { after = s.reply(move req, move d)? } else { s.drop_request(move req) }
+        assert sent is .Ok(x) && x.servers == 1
+        assert results == [true, true, true]
+        assert first == .Some((1, 0, false)) && second == .Some((1, 1, false))
+        assert !after
+    }? }
+}

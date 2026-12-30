@@ -1,0 +1,23 @@
+namespace bloodoryx
+
+test "discovery lists services with their settings and ports, and clean keeps those in use" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-discover") { root =>
+        assert discover(root)?.is_empty()
+        let config = TopicConfig { payload_bytes: 4096, history: 2 }
+        let p = Publisher.new(Topic.open_or_create(root, "camera/front", config)?)?
+        defer Publisher.close(move p)
+        EventService.close(EventService.open_or_create(root, "door", EventConfig {})?)
+        let s = Server.new(Rpc.open_or_create(root, "add", RpcConfig { max_clients: 3 })?)?
+        defer Server.close(move s)
+        let all = discover(root)?
+        assert all.len() == 3
+        assert all[0] == ServiceInfo { name: "add", kind: .Rpc(RpcConfig { max_clients: 3 }), senders: 0, receivers: 1 }
+        assert all[1] == ServiceInfo { name: "camera/front", kind: .Topic(config), senders: 1, receivers: 0 }
+        assert all[2] == ServiceInfo { name: "door", kind: .Event(EventConfig {}), senders: 0, receivers: 0 }
+        assert clean(root)? == 1
+        assert discover(root)?.len() == 2
+        // A deleted service can be created again, with other settings.
+        EventService.close(EventService.open_or_create(root, "door", EventConfig { events: 4 })?)
+        assert discover(root)?.len() == 3
+    }? }
+}

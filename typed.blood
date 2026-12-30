@@ -1,0 +1,36 @@
+/// Sending whole values. Any type with `@derive(bind.Pack)` works, including ones with strings,
+/// lists and options.
+///
+/// A payload holds the packed value's length in its first 8 bytes, and then the packed bytes. So
+/// each side makes one copy. `write_u64` and `read_u64` make none, but need offsets by hand.
+///
+/// Packed bytes don't say what type they are. Reading checks that the bytes fit the type exactly,
+/// which finds most mistakes but not all: two structs with the same field types look the same.
+/// Use the `format` setting to keep programs with different types apart.
+namespace bloodoryx
+
+/// The payload for a value: its length, its packed bytes, and zeros up to a multiple of 8.
+fn encode<T: bind.Pack>(value: T) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    for _ in 0..8u64 { out.push(0) }
+    bind.Pack.pack(value, mut out)
+    let n = out.len() - 8
+    std.bytes.store_u64_le(mut out, 0, n)
+    while out.len() % 8 != 0 { out.push(0) }
+    Vec { items: out }
+}
+
+/// The value at `at`. Another process wrote these bytes, so nothing about them is trusted.
+fn decode<T: bind.Pack>(seg: Segment, at: u64, limit: u64) -> T fails { Error } {
+    let n = seg.load(at)
+    if limit < 8 || n > limit - 8 { fail .WrongType }
+    let bytes = seg.load_bytes(at + 8, n)
+    let r = bind.reader_with_limit(bytes, n) catch { bind.TooLarge { .. } => fail .WrongType }
+    let v: T = bind.Pack.unpack(bytes, mut r) catch { Malformed { .. } => fail .WrongType }
+    bind.finished(bytes, r) catch { Malformed { .. } => fail .WrongType }
+    v
+}
+
+/// The payload size that `value` needs. Integers take more bytes the larger they are, up to 10
+/// for a `u64`, so measure the largest value that you expect.
+pub fn payload_bytes_for<T: bind.Pack>(value: T) -> u64 { encode(value).len() }

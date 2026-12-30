@@ -1,0 +1,97 @@
+/// Finding services, and deleting the ones that nobody uses.
+namespace bloodoryx
+
+@derive(Copy, Eq, Show)
+pub enum ServiceKind {
+    Topic { config: TopicConfig },
+    Event { config: EventConfig },
+    Rpc { config: RpcConfig },
+}
+
+@derive(Eq, Show)
+pub struct ServiceInfo {
+    name: str,
+    kind: ServiceKind,
+    /// Live publishers, notifiers or clients.
+    senders: u64,
+    /// Live subscribers, listeners or servers.
+    receivers: u64,
+}
+
+/// A registry file's kind and the name of its service. `None` for any other file.
+priv fn parse(file: str) -> Option<(Kind, str)> {
+    for kind in [Kind.Topic, Kind.Event, Kind.Requests, Kind.Responses] {
+        let prefix = "bloodoryx_${kind.tag()}_"
+        if !file.starts_with(prefix) { continue }
+        let bytes = std.enc.hex_decode_vec(file[prefix.len()..file.len()]) ?? []
+        if bytes.is_empty() { return .None }
+        let name = std.text.from_utf8(bytes) catch { Malformed { .. } => return .None }
+        return .Some((kind, name))
+    }
+    .None
+}
+
+priv struct Look { shape: Shape, senders: u64, receivers: u64 }
+
+/// Reads a registry after removing its dead ports. `None` if it's gone or unreadable.
+priv fn look(root: str, kind: Kind, name: str) -> Option<Look> needs { std.sys.Fs } fails { Error } {
+    let base = base_path(root, kind, name)
+    let guard = std.sys.Fs.lock_path(base) catch { e => fail io(e) }
+    defer std.sys.Fs.Lock.release(move guard)
+    let r = attach(root, base) catch {
+        Error.Corrupt => return .None,
+        Error.Io(e) => { if e.kind is .NotFound { return .None }; fail io(e) }
+        e => fail e.clone(),
+    }
+    defer Registry.close(move r)
+    r.reap()?
+    .Some(Look { shape: r.shape, senders: r.live(.Sender), receivers: r.live(.Receiver) })
+}
+
+/// Every service in `root`, sorted by name.
+pub fn discover(root: str) -> Vec<ServiceInfo> needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(root) catch { e => fail io(e) }
+    let out: Vec<ServiceInfo> = []
+    for f in files {
+        let .Some((kind, name)) = parse(f.name) else { continue }
+        if kind is .Responses { continue }
+        let .Some(l) = look(root, kind, name)? else { continue }
+        let w = l.shape.settings
+        let what: ServiceKind = match kind {
+            .Topic => .Topic(TopicConfig.from_settings(w)),
+            .Event => .Event(EventConfig.from_settings(w)),
+            .Requests | .Responses => {
+                let .Some(res) = look(root, .Responses, name)? else { continue }
+                .Rpc(RpcConfig.from_topics(TopicConfig.from_settings(w), TopicConfig.from_settings(res.shape.settings)))
+            }
+        }
+        out.push(ServiceInfo { name, kind: what, senders: l.senders, receivers: l.receivers })
+    }
+    out.sort_by() { a, b => std.Ord.cmp(a.name, b.name) }
+    out
+}
+
+/// Deletes the services in `root` that no process has open, and answers how many registries it
+/// deleted. An [[Rpc]] has two. Empty lock files stay.
+pub fn clean(root: str) -> u64 needs { std.sys.Fs, std.sys.Unix } fails { Error } {
+    let files = std.sys.Fs.list(root) catch { e => fail io(e) }
+    let n = 0u64
+    for f in files {
+        let .Some((kind, name)) = parse(f.name) else { continue }
+        let base = base_path(root, kind, name)
+        let guard = std.sys.Fs.lock_path(base) catch { e => fail io(e) }
+        defer std.sys.Fs.Lock.release(move guard)
+        let exists = std.sys.Fs.exists(base) catch { e => fail io(e) }
+        if exists && delete_unused(root, base)? { n += 1 }
+    }
+    // Bells of processes that died.
+    for f in files {
+        if !f.name.starts_with("bloodoryx_bell_") { continue }
+        let path = std.path.join(root, f.name)
+        match move (try std.sys.Unix.connect(path)) {
+            .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+            .Err(e) => if e.kind == .Other(std.os.ECONNREFUSED) { std.sys.Fs.remove(path) ?? () },
+        }
+    }
+    n
+}

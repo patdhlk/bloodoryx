@@ -1,0 +1,297 @@
+/// A request-response service. Every server gets each request, and any of them can answer it
+/// with one response or a stream of them.
+///
+/// It consists of two topics, one in each direction. A header in front of each payload says who
+/// asked and which request a response belongs to.
+namespace bloodoryx
+
+@derive(Copy, Eq, Show)
+pub struct RpcConfig {
+    /// Sizes of the payloads, multiples of 8.
+    request_bytes: u64 = 64,
+    response_bytes: u64 = 64,
+    max_clients: u64 = 8,
+    max_servers: u64 = 2,
+    /// Requests that can wait for a server from each client.
+    request_buffer: u64 = 4,
+    /// Responses that can wait for a client from each server.
+    response_buffer: u64 = 4,
+    /// Requests or responses that a port can hold at once from each port on the other side.
+    max_held: u64 = 2,
+    /// Your number for what the payloads mean. See [[TopicConfig]].
+    format: u64 = 0,
+}
+
+priv const HEADER: u64 = 64
+
+fn RpcConfig.requests(c: RpcConfig) -> TopicConfig {
+    TopicConfig {
+        payload_bytes: c.request_bytes + HEADER, max_publishers: c.max_clients,
+        max_subscribers: c.max_servers, buffer: c.request_buffer, max_held: c.max_held, format: c.format,
+    }
+}
+
+fn RpcConfig.responses(c: RpcConfig) -> TopicConfig {
+    TopicConfig {
+        payload_bytes: c.response_bytes + HEADER, max_publishers: c.max_servers,
+        max_subscribers: c.max_clients, buffer: c.response_buffer, max_held: c.max_held, format: c.format,
+    }
+}
+
+fn RpcConfig.from_topics(req: TopicConfig, res: TopicConfig) -> RpcConfig {
+    RpcConfig {
+        request_bytes: req.payload_bytes - HEADER, response_bytes: res.payload_bytes - HEADER,
+        max_clients: req.max_publishers, max_servers: req.max_subscribers,
+        request_buffer: req.buffer, response_buffer: res.buffer, max_held: req.max_held, format: req.format,
+    }
+}
+
+pub linear struct Rpc { priv requests: Topic, priv responses: Topic }
+
+pub fn Rpc.open_or_create(root: str, name: str, config: RpcConfig) -> Rpc needs { std.sys.Fs } fails { Error } {
+    if !payload_ok(config.request_bytes) || !payload_ok(config.response_bytes) { fail .BadConfig }
+    let requests = Topic.open(root, .Requests, name, config.requests())?
+    errdefer Topic.close(move requests)
+    let responses = Topic.open(root, .Responses, name, config.responses())?
+    Rpc { requests: move requests, responses: move responses }
+}
+
+pub fn Rpc.close(move r: Rpc) needs { std.sys.Fs } {
+    let Rpc { requests, responses } = move r
+    Topic.close(move requests)
+    Topic.close(move responses)
+}
+
+/// The same draft without its header.
+priv fn body(move d: Draft) -> Draft {
+    let Draft { chunk, at, bytes, epoch } = move d
+    Draft { chunk, at: at + HEADER, bytes: bytes - HEADER, epoch }
+}
+
+pub linear struct Client { priv out: Publisher, priv answers: Subscriber, priv last_id: u64 }
+
+/// A request that was sent.
+@derive(Copy, Eq, Show)
+pub struct Sent {
+    /// Matches [[Response]]'s `id`.
+    id: u64,
+    /// How many servers got it. With 0, no response will come.
+    servers: u64,
+}
+
+/// A received response. The compiler refuses code that doesn't release it.
+pub linear struct Response {
+    pub id: u64,
+    /// Whether this server is done with the request.
+    pub last: bool,
+    priv sample: Sample,
+}
+
+/// A response that [[Client.take]] received.
+pub struct Answer<T> {
+    /// The `id` that [[Client.ask]] answered.
+    id: u64,
+    /// Whether this server is done with the request.
+    last: bool,
+    value: T,
+}
+
+/// Connects a client. It takes over `rpc` and closes it with the port.
+pub fn Client.new(move rpc: Rpc) -> Client needs { std.sys.Fs, std.sys.Poll } fails { Error } {
+    let Rpc { requests, responses } = move rpc
+    // The way back comes first, so that it exists when a server gets the first request.
+    let answers = Subscriber.new(move responses) catch { e => { Topic.close(move requests); fail e.clone() } }
+    errdefer Subscriber.close(move answers)
+    let out = Publisher.new(move requests)?
+    Client { out: move out, answers: move answers, last_id: 0 }
+}
+
+/// How many servers the client is connected to.
+pub fn Client.servers(mut c: Client) -> u64 needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    c.out.refresh()?
+    c.out.subscribers()
+}
+
+/// Starts a request to fill in place, or `None` when the client already has two drafts.
+pub fn Client.draft(mut c: Client) -> Option<Draft> {
+    if c.out.draft() is .Some(d) { .Some(body(move d)) } else { .None }
+}
+
+pub fn Client.write_u64(c: Client, d: Draft, offset: u64, v: u64) { c.out.write_u64(d, offset, v) }
+/// Writes a whole value into the draft. See [[payload_bytes_for]] for its size.
+pub fn Client.write<T: bind.Pack>(c: Client, d: Draft, value: T) fails { Error } { c.out.write(d, value)? }
+
+/// Sends a value as a request. The same as `draft`, `write` and `send`.
+pub fn Client.ask<T: bind.Pack>(mut c: Client, value: T) -> Sent
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let .Some(d) = c.draft() else { fail .TooManyDrafts }
+    c.write(d, value) catch { e => { c.discard(move d); fail e.clone() } }
+    c.send(move d)?
+}
+
+pub fn Client.discard(mut c: Client, move d: Draft) { c.out.discard(move d) }
+
+pub fn Client.send(mut c: Client, move d: Draft) -> Sent
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    c.last_id += 1
+    let head = d.at - HEADER
+    c.out.seg.store(head, c.answers.slot)
+    c.out.seg.store(head + 8, c.answers.epoch)
+    c.out.seg.store(head + 16, c.last_id)
+    let servers = c.out.send(move d)?
+    Sent { id: c.last_id, servers }
+}
+
+/// The next response, or `None` when there is none. It never waits.
+pub fn Client.receive(mut c: Client) -> Option<Response> needs { std.sys.Fs } fails { Error } {
+    let .Some(s) = c.answers.receive()? else { return .None }
+    let id = c.answers.read_u64(s, 0)
+    let last = c.answers.read_u64(s, 8) != 0
+    .Some(Response { id, last, sample: move s })
+}
+
+/// Sleeps until a response arrives. See [[Subscriber.wait]].
+pub fn Client.wait(mut c: Client, timeout: Option<std.time.Duration>) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    c.answers.wait(timeout)?
+}
+
+pub fn Client.read_u64(c: Client, r: Response, offset: u64) -> u64 { c.answers.read_u64(r.sample, HEADER + offset) }
+
+/// Reads the payload as a value. It's a copy, so it stays valid after `release`.
+pub fn Client.read<T: bind.Pack>(c: Client, r: Response) -> T fails { Error } {
+    c.answers.read_at<T>(r.sample.from, r.sample.epoch, r.sample.at + HEADER, r.sample.bytes - HEADER)?
+}
+
+/// Receives the next response as a value, or `None` when there is none. The same as `receive`,
+/// `read` and `release`.
+pub fn Client.take<T: bind.Pack>(mut c: Client) -> Option<Answer<T>> needs { std.sys.Fs } fails { Error } {
+    let .Some(r) = c.receive()? else { return .None }
+    let id = r.id
+    let last = r.last
+    let got = try c.read<T>(r)
+    c.release(move r)
+    match move got { .Ok(value) => .Some(Answer { id, last, value }), .Err(e) => fail e.clone() }
+}
+
+pub fn Client.release(mut c: Client, move r: Response) {
+    let Response { sample, .. } = move r
+    c.answers.release(move sample)
+}
+
+/// Includes this port in the set's next wait only, and answers whether it already has something
+/// to receive. See [[WaitSet]].
+pub fn Client.watch(mut c: Client, mut set: WaitSet) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Poll } fails { Error } {
+    c.answers.watch(mut set)?
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Fs, std.sys.Poll } {
+    let Client { out, answers, .. } = move c
+    Publisher.close(move out)
+    Subscriber.close(move answers)
+}
+
+pub linear struct Server { priv inbox: Subscriber, priv out: Publisher }
+
+/// A received request. The compiler refuses code that neither answers nor drops it.
+pub linear struct Request { priv client: u64, priv client_epoch: u64, priv id: u64, priv sample: Sample }
+
+/// Connects a server. It takes over `rpc` and closes it with the port.
+pub fn Server.new(move rpc: Rpc) -> Server needs { std.sys.Fs } fails { Error } {
+    let Rpc { requests, responses } = move rpc
+    let out = Publisher.new(move responses) catch { e => { Topic.close(move requests); fail e.clone() } }
+    errdefer Publisher.close(move out)
+    let inbox = Subscriber.new(move requests)?
+    Server { inbox: move inbox, out: move out }
+}
+
+/// The next request, or `None` when there is none. It never waits.
+pub fn Server.receive(mut s: Server) -> Option<Request> needs { std.sys.Fs } fails { Error } {
+    let .Some(x) = s.inbox.receive()? else { return .None }
+    let client = s.inbox.read_u64(x, 0)
+    let client_epoch = s.inbox.read_u64(x, 8)
+    let id = s.inbox.read_u64(x, 16)
+    .Some(Request { client, client_epoch, id, sample: move x })
+}
+
+/// Sleeps until a request arrives. See [[Subscriber.wait]].
+pub fn Server.wait(mut s: Server, timeout: Option<std.time.Duration>) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.inbox.wait(timeout)?
+}
+
+pub fn Server.read_u64(s: Server, q: Request, offset: u64) -> u64 { s.inbox.read_u64(q.sample, HEADER + offset) }
+
+/// Reads the payload as a value. It's a copy, so it stays valid after the reply.
+pub fn Server.read<T: bind.Pack>(s: Server, q: Request) -> T fails { Error } {
+    s.inbox.read_at<T>(q.sample.from, q.sample.epoch, q.sample.at + HEADER, q.sample.bytes - HEADER)?
+}
+
+/// Starts a response to fill in place, or `None` when the server already has two drafts.
+pub fn Server.draft(mut s: Server) -> Option<Draft> {
+    if s.out.draft() is .Some(d) { .Some(body(move d)) } else { .None }
+}
+
+pub fn Server.write_u64(s: Server, d: Draft, offset: u64, v: u64) { s.out.write_u64(d, offset, v) }
+/// Writes a whole value into the draft. See [[payload_bytes_for]] for its size.
+pub fn Server.write<T: bind.Pack>(s: Server, d: Draft, value: T) fails { Error } { s.out.write(d, value)? }
+
+pub fn Server.discard(mut s: Server, move d: Draft) { s.out.discard(move d) }
+
+priv fn Server.answer(mut s: Server, q: Request, move d: Draft, last: bool) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let head = d.at - HEADER
+    s.out.seg.store(head, q.id)
+    s.out.seg.store(head + 8, if last { 1 } else { 0 })
+    s.out.send_to(q.client, q.client_epoch, move d)?
+}
+
+/// Sends a response and keeps the request open for more. Answers `false` when the client is gone
+/// or its buffer is full, and then the response is lost.
+pub fn Server.stream(mut s: Server, q: Request, move d: Draft) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    s.answer(q, move d, false)?
+}
+
+/// Sends the last response and ends the request. Answers as [[Server.stream]] does.
+pub fn Server.reply(mut s: Server, move q: Request, move d: Draft) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let sent = try s.answer(q, move d, true)
+    s.drop_request(move q)
+    match sent { .Ok(ok) => ok, .Err(e) => fail e.clone() }
+}
+
+/// Sends a value and keeps the request open for more. The same as `draft`, `write` and `stream`.
+pub fn Server.respond_more<T: bind.Pack>(mut s: Server, q: Request, value: T) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let .Some(d) = s.draft() else { fail .TooManyDrafts }
+    s.write(d, value) catch { e => { s.discard(move d); fail e.clone() } }
+    s.stream(q, move d)?
+}
+
+/// Sends a value as the last response. The same as `draft`, `write` and `reply`. The request
+/// ends even if this fails.
+pub fn Server.respond<T: bind.Pack>(mut s: Server, move q: Request, value: T) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let .Some(d) = s.draft() else { s.drop_request(move q); fail .TooManyDrafts }
+    s.write(d, value) catch { e => { s.discard(move d); s.drop_request(move q); fail e.clone() } }
+    s.reply(move q, move d)?
+}
+
+/// Ends the request without a response. The client isn't told.
+pub fn Server.drop_request(mut s: Server, move q: Request) {
+    let Request { sample, .. } = move q
+    s.inbox.release(move sample)
+}
+
+/// Includes this port in the set's next wait only, and answers whether it already has something
+/// to receive. See [[WaitSet]].
+pub fn Server.watch(mut s: Server, mut set: WaitSet) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Poll } fails { Error } {
+    s.inbox.watch(mut set)?
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Poll } {
+    let Server { inbox, out } = move s
+    Subscriber.close(move inbox)
+    Publisher.close(move out)
+}

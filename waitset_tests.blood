@@ -1,0 +1,124 @@
+namespace bloodoryx
+
+priv fn put_sample(mut p: Publisher, v: u64) -> u64 needs { std.sys.Host } fails { Error } {
+    let .Some(d) = p.draft() else { return 0 }
+    p.write_u64(d, 0, v)
+    p.send(move d)?
+}
+
+priv fn get_sample(mut s: Subscriber) -> Option<u64> needs { std.sys.Host } fails { Error } {
+    let .Some(x) = s.receive()? else { return .None }
+    let v = s.read_u64(x, 0)
+    s.release(move x)
+    .Some(v)
+}
+
+test "a set wakes for any of its ports, before and during the sleep" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-set") { root =>
+        let p = Publisher.new(Topic.open_or_create(root, "cam", TopicConfig {})?)?
+        defer Publisher.close(move p)
+        let cam = Subscriber.new(Topic.open_or_create(root, "cam", TopicConfig {})?)?
+        defer Subscriber.close(move cam)
+        let n = Notifier.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Notifier.close(move n)
+        let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Listener.close(move door)
+        let client = Client.new(Rpc.open_or_create(root, "rpc", RpcConfig {})?)?
+        defer Client.close(move client)
+        let server = Server.new(Rpc.open_or_create(root, "rpc", RpcConfig {})?)?
+        defer Server.close(move server)
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        let soon: Option<std.time.Duration> = .Some(std.time.millis(20))
+
+        for round in 0..200u64 {
+            // Nothing is there while the ports are being watched, so the bell has to ring.
+            assert !cam.watch(mut set)? && !door.watch(mut set)?
+            assert !client.watch(mut set)? && !server.watch(mut set)?
+            match round % 4 {
+                0 => { assert put_sample(mut p, round)? == 1; assert set.wait(.None)?; assert get_sample(mut cam)? == .Some(round) }
+                1 => { assert n.notify(3)? == 1; assert set.wait(.None)?; assert door.next() == .Some(Event { id: 3, times: 1 }) }
+                2 => {
+                    if client.draft() is .Some(d) { let _ = client.send(move d)? }
+                    assert set.wait(.None)?
+                    assert server.receive()? is .Some(q) && { server.drop_request(move q); true }
+                }
+                _ => {}
+            }
+        }
+        // Whatever arrived before `watch` ends the wait at once.
+        assert n.notify(5)? == 1
+        assert !cam.watch(mut set)? && door.watch(mut set)?
+        assert set.wait(.None)?
+        assert door.next() is .Some
+        // Early returns are allowed, so drain them before testing the timeout.
+        while { let _ = cam.watch(mut set)?; set.wait(soon)? } {}
+        let start = std.perf.now_ns()
+        let _ = cam.watch(mut set)?
+        assert !set.wait(soon)?
+        assert std.perf.now_ns() - start >= 19_000_000
+    }? }
+}
+
+test "a port works with its own wait, with a set, and after the set" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-move") { root =>
+        let n = Notifier.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Notifier.close(move n)
+        let door = Listener.new(EventService.open_or_create(root, "door", EventConfig {})?)?
+        defer Listener.close(move door)
+        for _ in 0..20u64 {
+            assert door.wait(.Some(std.time.millis(1)))? == .None
+            let set = WaitSet.new()
+            defer WaitSet.close(move set)
+            assert !door.watch(mut set)?
+            assert n.notify(1)? == 1
+            assert set.wait(.None)?
+            assert door.next() is .Some
+            assert !door.watch(mut set)?
+        }
+        // The last set is closed while the port still points at it.
+        assert n.notify(2)? == 1
+        assert door.wait(.None)? == .Some(Event { id: 2, times: 1 })
+        let left = std.sys.Fs.list(root)?.filter { f => f.name.starts_with("bloodoryx_bell_") }
+        assert left.len() == 1
+    }? }
+}
+
+test "timers end a wait, count missed periods and can be restarted" {
+    provide { std.sys.Host } {
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        let slow = Timer.new(std.time.seconds(60))
+        let fast = Timer.new(std.time.millis(10))
+        let start = std.perf.now_ns()
+        for i in 1..6u64 {
+            assert !slow.watch(mut set)
+            let _ = fast.watch(mut set)
+            assert set.wait(.None)?
+            assert fast.due() >= 1 && fast.due() == 0 && slow.due() == 0
+            assert std.perf.now_ns() - start >= i * 10_000_000
+        }
+        std.sys.Clock.sleep(std.time.millis(35))
+        assert fast.watch(mut set) && set.wait(.None)?
+        assert fast.due() >= 3
+        std.sys.Clock.sleep(std.time.millis(15))
+        fast.restart()
+        assert fast.due() == 0
+    }
+}
+
+test "a wait that would never end is refused, and so are ports from another directory" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-refuse") { root =>
+        let set = WaitSet.new()
+        defer WaitSet.close(move set)
+        assert (try set.wait(.None)) is .Err(e) && e == .NothingWatched
+        assert !set.wait(.Some(std.time.millis(1)))?
+        std.sys.Fs.make_dir_all("$root/b")?
+        let x = Listener.new(EventService.open_or_create(root, "x", EventConfig {})?)?
+        defer Listener.close(move x)
+        let y = Listener.new(EventService.open_or_create("$root/b", "y", EventConfig {})?)?
+        defer Listener.close(move y)
+        assert !x.watch(mut set)?
+        assert (try y.watch(mut set)) is .Err(e) && e == .OtherRoot
+    }? }
+}

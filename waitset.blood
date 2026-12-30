@@ -1,0 +1,95 @@
+/// Waiting for several ports and timers at once.
+///
+/// ```blood
+/// while true {
+///     let _ = camera.watch(mut set)?
+///     let _ = door.watch(mut set)?
+///     let _ = set.wait(.None)?
+///     while door.next() is .Some(e) { .. }
+///     // Receive from `camera` until it answers `None`.
+/// }
+/// ```
+///
+/// A set doesn't store its ports. Every round names them again, so a port can come, go or close
+/// between two rounds, and there is nothing to detach. All ports of a set must be in the same
+/// root directory.
+namespace bloodoryx
+
+pub linear struct WaitSet {
+    /// The bell that all watched ports share, so a set has one socket for any number of ports.
+    bell: Bell,
+    /// What was watched since the last wait.
+    priv watched: u64,
+    priv ready: bool,
+    /// When the first watched timer is due.
+    priv soonest: Option<u64>,
+}
+
+pub fn WaitSet.new() -> WaitSet { WaitSet { bell: Bell.new(), watched: 0, ready: false, soonest: .None } }
+
+/// Counts a port or timer for the next wait. The port has armed `bell` first.
+fn WaitSet.include(mut w: WaitSet, ready: bool) -> bool {
+    w.watched += 1
+    w.ready = w.ready || ready
+    ready
+}
+
+/// Sleeps until something that was watched since the last wait has data or is due. Answers
+/// `false` if the timeout passes first. `None` waits for as long as it takes.
+///
+/// It can return `true` too early, such as when a sender closes. So receive from each port until
+/// it has nothing left, rather than counting on one.
+pub fn WaitSet.wait(mut w: WaitSet, timeout: Option<std.time.Duration>) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    if w.watched == 0 && timeout is .None { fail .NothingWatched }
+    let ready = w.ready
+    let timer = Deadline { at: w.soonest }
+    w.watched = 0
+    w.ready = false
+    w.soonest = .None
+    if ready { return true }
+    w.bell.prepare() catch { e => fail io(e) }
+    let end = Deadline.after(timeout)
+    while true {
+        if timer.passed() { return true }
+        if end.passed() { return false }
+        // A signal can end the sleep before its time.
+        if w.bell.sleep(timer.sooner(end).left())? { return true }
+    }
+    false
+}
+
+/// Ports that were watched stay usable.
+pub fn WaitSet.close(move w: WaitSet) needs { std.sys.Fs, std.sys.Poll } {
+    let WaitSet { bell, .. } = move w
+    Bell.close(move bell)
+}
+
+/// A repeating timer for a [[WaitSet]].
+@derive(Copy)
+pub struct Timer { priv every: u64, priv at: u64 }
+
+/// A timer that is first due one `period` from now.
+pub fn Timer.new(period: std.time.Duration) -> Timer requires period.ns > 0 {
+    let every = period.ns.to_u64()
+    Timer { every, at: std.perf.now_ns() + every }
+}
+
+/// How many periods passed since the last call that didn't answer 0.
+pub fn Timer.due(mut t: Timer) -> u64 {
+    let now = std.perf.now_ns()
+    if now < t.at { return 0 }
+    let n = (now - t.at) / t.every + 1
+    t.at += n * t.every
+    n
+}
+
+/// Starts the current period again. With a call for each received message, the timer is only due
+/// when messages stop.
+pub fn Timer.restart(mut t: Timer) { t.at = std.perf.now_ns() + t.every }
+
+/// Ends the set's next wait when this timer is due.
+pub fn Timer.watch(t: Timer, mut set: WaitSet) -> bool {
+    set.soonest = Deadline { at: .Some(t.at) }.sooner(Deadline { at: set.soonest }).at
+    set.include(t.at <= std.perf.now_ns())
+}

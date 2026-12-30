@@ -1,0 +1,200 @@
+/// Sleeping without polling.
+///
+/// A receiver that wants to sleep writes a ticket to its registry slot, looks at its queues once
+/// more, and then waits on a Unix socket. A sender first stores its data, then reads the ticket,
+/// and writes one byte to the socket if there is one. Both sides have a full fence between the
+/// two steps, so at least one of them sees the other and no wake-up is lost.
+///
+/// While the receiver is awake, a sender makes no system call.
+namespace bloodoryx
+
+/// A socket that wakes one sleeper. Every receiver port has a bell of its own for its `wait`,
+/// and all ports in a [[WaitSet]] share the set's bell. The registry says which bell to ring.
+linear struct Bell {
+    /// Names the socket, or 0 until the first use opens it.
+    id: u64,
+    root: str,
+    /// Empty, or the listening socket and then one connection for each sender that rang.
+    fds: Vec<std.os.Fd>,
+    /// The poll token of each entry in `fds`. The listening socket has 0.
+    ids: Vec<u64>,
+    next_id: u64,
+    pollers: Vec<std.sys.Poller>,
+    events: Vec<std.sys.PollEvent>,
+}
+
+fn Bell.new() -> Bell {
+    Bell { id: 0, root: "", fds: Vec.new_linear<std.os.Fd>(), ids: [], next_id: 0, pollers: [], events: [] }
+}
+
+/// Socket paths can have only about 100 bytes, so they have a number instead of a service name.
+fn bell_path(root: str, id: u64) -> str { std.path.join(root, "bloodoryx_bell_$id") }
+
+/// Makes [[Bell.sleep]] possible, even if there is no port to be woken by.
+fn Bell.prepare(mut b: Bell) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if b.pollers.len() > 0 { return }
+    let poller = std.sys.Poll.open()?
+    b.pollers.push(move poller)
+}
+
+/// Opens the socket on first use. `seed` must never repeat: a sender keeps its connection for
+/// as long as the bell's id stays the same, so a reused id would ring a socket that is closed.
+priv fn Bell.open(mut b: Bell, root: str, seed: str) needs { std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    if b.id != 0 { return }
+    b.prepare()?
+    // Try again if the hash of another seed is the same.
+    for n in 0..8u64 {
+        let id = std.num.max(std.hash.xxh64(seed, n), 1)
+        match move (try std.sys.Unix.listen(bell_path(root, id), 1024)) {
+            .Ok(fd) => {
+                b.id = id
+                b.root = root.clone()
+                b.watch(move fd)?
+                return
+            }
+            .Err(e) => if !(e.kind is .Exists) && e.kind != .Other(std.os.EADDRINUSE) { fail e.clone() },
+        }
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+/// Points the receiver in `slot` at this bell and announces that it's about to sleep. The
+/// receiver must look at its queues after this. `ticket` is the last one it used.
+fn Bell.arm(mut b: Bell, r: Registry, slot: u64, mut ticket: u64) needs { std.sys.Unix, std.sys.Poll } fails { Error } {
+    if b.id != 0 && b.root != r.root { fail .OtherRoot }
+    ticket += 1
+    b.open(r.root, "${r.base} $slot $ticket") catch { e => fail io(e) }
+    // A sender reads the ticket first, so it finds this bell or a later one.
+    r.set_bell(slot, b.id)
+    r.set_ticket(slot, ticket)
+    r.seg.pin.fence_seq_cst()
+}
+
+priv fn Bell.watch(mut b: Bell, move fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let i = b.fds.len_linear()
+    let id = b.next_id
+    b.next_id += 1
+    b.fds.push_linear(move fd)
+    b.ids.push(id)
+    std.sys.Poll.register_fd(mut b.pollers[0], b.fds[i].borrow(), std.sys.Token { raw: id }, .of(.Readable))?
+}
+
+/// Waits for a sender to ring, or for the timeout, and answers whether anything happened. That
+/// can also be a sender that closed.
+fn Bell.sleep(mut b: Bell, timeout_ns: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    b.sleep_io(timeout_ns) catch { e => fail io(e) }
+}
+
+priv fn Bell.sleep_io(mut b: Bell, timeout_ns: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut b.pollers[0], mut b.events, timeout_ns)?
+    for i in 0..b.events.len() {
+        let id = b.events[i].token.raw
+        if id == 0 {
+            let fd = std.sys.Unix.accept(b.fds[0])?
+            b.watch(move fd)?
+        } else {
+            b.drain(id)?
+        }
+    }
+    b.events.len() > 0
+}
+
+/// Reads the bytes of one connection, and closes it when its sender is gone.
+priv fn Bell.drain(mut b: Bell, id: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for i in 1..b.fds.len() {
+        if b.ids[i] != id { continue }
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(b.fds[i], mut into, 4096) ?? 0
+        if n == 0 {
+            std.sys.Poll.deregister_fd(mut b.pollers[0], b.fds[i].borrow())?
+            let last = b.fds.len_linear() - 1
+            b.fds.swap(i, last)
+            b.ids[i] = b.ids[last]
+            b.ids.truncate(last)
+            if move (try b.fds.pop_linear()) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+        }
+        return
+    }
+}
+
+fn Bell.close(move b: Bell) needs { std.sys.Fs, std.sys.Poll } {
+    let Bell { id, root, fds, pollers, .. } = move b
+    if id != 0 { std.sys.Fs.remove(bell_path(root, id)) ?? () }
+    for p in mut pollers { std.sys.Poll.close(mut p) ?? () }
+    fds.drain_with() { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+/// The sender's side: its connections to receivers that it has woken.
+linear struct Ringer {
+    /// One entry for each receiver slot, with the bell that it belongs to.
+    fds: Vec<Option<std.os.Fd>>,
+    bells: Vec<u64>,
+    /// The last ticket that this sender rang for, so that it rings once for each sleep.
+    rung: Vec<u64>,
+}
+
+fn Ringer.new(receivers: u64) -> Ringer {
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    for _ in 0..receivers { fds.push_linear(.None) }
+    Ringer { fds: move fds, bells: Vec.filled(receivers, 0), rung: Vec.filled(receivers, 0) }
+}
+
+/// Wakes the receiver in `slot` if it sleeps. The caller has stored its data and then called
+/// `fence_seq_cst`.
+fn Ringer.ring(mut k: Ringer, r: Registry, slot: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { Error } {
+    let ticket = r.ticket(slot)
+    if ticket == 0 || ticket == k.rung[slot] { return }
+    k.wake(r, slot, r.bell(slot)) catch {
+        // The receiver is gone, or it has bytes that it hasn't read and wakes up anyway.
+        e => if !(e.kind is .NotFound | .BrokenPipe | .WouldBlock)
+            && e.kind != .Other(std.os.ECONNREFUSED) && e.kind != .Other(std.os.ECONNRESET) {
+            fail .NotWoken(e.clone())
+        }
+    }
+    k.rung[slot] = ticket
+}
+
+priv fn Ringer.wake(mut k: Ringer, r: Registry, slot: u64, bell: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if k.bells[slot] != bell {
+        k.hang_up(slot)
+        let fd = std.sys.Unix.connect(bell_path(r.root, bell))?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        // A receiver that is stopped must not be able to block its senders.
+        std.sys.Net.set_nonblocking(fd, true)?
+        if std.mem.replace(mut k.fds[slot], .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        k.bells[slot] = bell
+    }
+    if k.fds[slot] is .Some(fd) { std.sys.Net.send(fd, b"!")? }
+}
+
+priv fn Ringer.hang_up(mut k: Ringer, slot: u64) needs { std.sys.Fs } {
+    if std.mem.replace(mut k.fds[slot], .None) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    k.bells[slot] = 0
+}
+
+fn Ringer.close(move k: Ringer) needs { std.sys.Fs } {
+    let Ringer { fds, .. } = move k
+    fds.drain_with() { move f => if move f is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+}
+
+/// When a wait ends, on the clock of `std.perf.now_ns`.
+@derive(Copy)
+struct Deadline { at: Option<u64> }
+
+fn Deadline.after(timeout: Option<std.time.Duration>) -> Deadline {
+    Deadline { at: if timeout is .Some(d) { .Some(std.perf.now_ns() + std.num.max(d.ns, 0).to_u64()) } else { .None } }
+}
+
+fn Deadline.passed(d: Deadline) -> bool {
+    if d.at is .Some(at) { std.perf.now_ns() >= at } else { false }
+}
+
+fn Deadline.left(d: Deadline) -> Option<u64> {
+    if d.at is .Some(at) { .Some(std.u64.saturating_sub(at, std.perf.now_ns())) } else { .None }
+}
+
+fn Deadline.sooner(a: Deadline, b: Deadline) -> Deadline {
+    let .Some(x) = a.at else { return b }
+    let .Some(y) = b.at else { return a }
+    if x < y { a } else { b }
+}

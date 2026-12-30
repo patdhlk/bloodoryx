@@ -1,0 +1,46 @@
+namespace bloodoryx
+
+priv fn events(root: str) -> EventService needs { std.sys.Fs } fails { Error } {
+    EventService.open_or_create(root, "door", EventConfig { events: 8, max_notifiers: 2 })?
+}
+
+test "listeners learn which events were raised and how often" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-event") { root =>
+        let n = Notifier.new(events(root)?)?
+        defer Notifier.close(move n)
+        assert n.notify(1)? == 0
+        let a = Listener.new(events(root)?)?
+        defer Listener.close(move a)
+        let b = Listener.new(events(root)?)?
+        defer Listener.close(move b)
+        assert a.next() == .None
+        for _ in 0..1000u64 { assert n.notify(3)? == 2 }
+        assert n.notify(7)? == 2
+        assert a.next() == .Some(Event { id: 3, times: 1000 })
+        assert n.notify(3)? == 2
+        assert a.next() == .Some(Event { id: 7, times: 1 })
+        assert a.next() == .Some(Event { id: 3, times: 1 })
+        assert a.next() == .None
+        assert b.next() == .Some(Event { id: 3, times: 1001 })
+        assert b.next() == .Some(Event { id: 7, times: 1 })
+        assert b.wait(.Some(std.time.millis(5)))? == .None
+        let bad = try n.notify(8)
+        assert bad is .Err(e) && e == .BadEvent
+    }? }
+}
+
+test "events survive their notifier, and a new notifier doesn't repeat them" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-event2") { root =>
+        let a = Listener.new(events(root)?)?
+        defer Listener.close(move a)
+        for _ in 0..50u64 {
+            let n = Notifier.new(events(root)?)?
+            let raised = try n.notify(2)
+            Notifier.close(move n)
+            assert raised is .Ok(1)
+        }
+        let seen = 0u64
+        while a.next() is .Some(e) { assert e.id == 2; seen += e.times }
+        assert seen == 50
+    }? }
+}

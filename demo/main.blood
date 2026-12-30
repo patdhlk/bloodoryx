@@ -1,0 +1,257 @@
+/// Demo programs. Each one runs in its own process; see the README.
+namespace bloodoryx.demo
+
+priv const ROOT: str = "/dev/shm"
+priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
+
+priv fn topic(name: str, bytes: u64) -> bloodoryx.Topic needs { std.sys.Fs } fails { bloodoryx.Error } {
+    bloodoryx.Topic.open_or_create(ROOT, name, bloodoryx.TopicConfig { payload_bytes: bytes })?
+}
+
+/// Waits for a sample, returns its first word and checks its last one.
+priv fn next(mut s: bloodoryx.Subscriber, last: u64, sleepy: bool) -> u64 needs { std.sys.Host } fails { bloodoryx.Error } {
+    while true {
+        if sleepy {
+            let arrived = s.wait(.Some(std.time.seconds(20)))?
+            assert arrived
+        }
+        if s.receive()? is .Some(x) {
+            let v = s.read_u64(x, 0)
+            let ok = s.read_u64(x, last) == v
+            s.release(move x)
+            assert ok
+            return v
+        }
+    }
+    0
+}
+
+priv fn send(mut p: bloodoryx.Publisher, v: u64, last: u64) -> u64 needs { std.sys.Host } fails { bloodoryx.Error } {
+    let .Some(d) = p.draft() else { return 0 }
+    p.write_u64(d, 0, v)
+    p.write_u64(d, last, v)
+    p.send(move d)?
+}
+
+/// Sends until somebody gets it.
+priv fn send_one(mut p: bloodoryx.Publisher, v: u64, last: u64) needs { std.sys.Host } fails { bloodoryx.Error } {
+    while send(mut p, v, last)? == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn echo(out: str, back: str, n: u64, bytes: u64, first: bool, sleepy: bool) -> u64 needs { std.sys.Host } fails { bloodoryx.Error } {
+    let s = bloodoryx.Subscriber.new(topic(back, bytes)?)?
+    defer bloodoryx.Subscriber.close(move s)
+    let p = bloodoryx.Publisher.new(topic(out, bytes)?)?
+    defer bloodoryx.Publisher.close(move p)
+    let last = bytes - 8
+    if first { send_one(mut p, 0, last)? }
+    let _ = next(mut s, last, sleepy)?
+    if !first { send_one(mut p, 0, last)? }
+    let start = std.perf.now_ns()
+    for i in 1..n + 1 {
+        if first { let _ = send(mut p, i, last)? }
+        let v = next(mut s, last, sleepy)?
+        assert v == i
+        if !first { let _ = send(mut p, i, last)? }
+    }
+    let took = std.perf.now_ns() - start
+    // Let the other side read the last sample before this port goes away.
+    std.sys.Clock.sleep(std.time.millis(50))
+    took
+}
+
+priv fn ping(n: u64, bytes: u64, sleepy: bool) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let ns = echo("ping", "pong", n, bytes, true, sleepy)?
+    std.sys.Stdio.write_out("$bytes bytes: ${ns / n / 2} ns one way, mean of $n round trips\n")?
+}
+
+@derive(Eq, bind.Pack)
+priv struct Scan { id: u64, frame: str, ranges: Vec<f32> }
+
+priv fn scan(i: u64, points: u64) -> Scan {
+    let ranges: Vec<f32> = []
+    for k in 0..points { ranges.push((i % 1000 + k).to_f32()) }
+    Scan { id: i, frame: "lidar/$i", ranges }
+}
+
+/// Like [[echo]], with whole values that have BYTES of list data. `first` checks each reply.
+priv fn echo_scan(out: str, back: str, n: u64, bytes: u64, first: bool) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let config = bloodoryx.TopicConfig { payload_bytes: bytes / 8 * 8 + 128, format: 1 }
+    let s = bloodoryx.Subscriber.new(bloodoryx.Topic.open_or_create(ROOT, back, config)?)?
+    defer bloodoryx.Subscriber.close(move s)
+    let p = bloodoryx.Publisher.new(bloodoryx.Topic.open_or_create(ROOT, out, config)?)?
+    defer bloodoryx.Publisher.close(move p)
+    let took = 0u64
+    for i in 0..n + 1 {
+        let mine = scan(i, bytes / 4)
+        let start = std.perf.now_ns()
+        // The other side may not be connected yet for the first one.
+        if first { while p.publish(mine)? == 0 { std.sys.Clock.sleep(std.time.millis(1)) } }
+        let theirs: Option<Scan> = .None
+        while theirs is .None { theirs = s.take<Scan>()? }
+        if !first && theirs is .Some(v) { while p.publish(v)? == 0 { std.sys.Clock.sleep(std.time.millis(1)) } }
+        if i > 0 { took += std.perf.now_ns() - start }
+        assert !first || theirs == .Some(mine)
+    }
+    if first { std.sys.Stdio.write_out("$bytes bytes: ${took / n / 2} ns one way, mean of $n round trips\n")? }
+    std.sys.Clock.sleep(std.time.millis(50))
+}
+
+priv fn call(n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let c = bloodoryx.Client.new(bloodoryx.Rpc.open_or_create(ROOT, "double", bloodoryx.RpcConfig {})?)?
+    defer bloodoryx.Client.close(move c)
+    while c.servers()? == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    let start = std.perf.now_ns()
+    for i in 1..n + 1 {
+        if c.draft() is .Some(d) {
+            c.write_u64(d, 0, i)
+            let sent = c.send(move d)?
+            assert sent.servers == 1 && sent.id == i
+        }
+        let arrived = c.wait(.Some(std.time.seconds(20)))?
+        assert arrived
+        if c.receive()? is .Some(r) {
+            let ok = r.id == i && c.read_u64(r, 0) == i * 2
+            c.release(move r)
+            assert ok
+        }
+    }
+    std.sys.Stdio.write_out("$n calls, ${(std.perf.now_ns() - start) / n} ns each\n")?
+}
+
+priv fn serve(n: u64) needs { std.sys.Host } fails { bloodoryx.Error } {
+    let s = bloodoryx.Server.new(bloodoryx.Rpc.open_or_create(ROOT, "double", bloodoryx.RpcConfig {})?)?
+    defer bloodoryx.Server.close(move s)
+    let done = 0u64
+    while done < n {
+        let _ = s.wait(.None)?
+        if s.receive()? is .Some(q) {
+            if s.draft() is .Some(d) {
+                s.write_u64(d, 0, s.read_u64(q, 0) * 2)
+                let _ = s.reply(move q, move d)?
+                done += 1
+            } else { s.drop_request(move q) }
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(50))
+}
+
+/// Serves `pub`, `raise` and `call` from one loop, until it has COUNT of each.
+priv fn hub(n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let stream = bloodoryx.Subscriber.new(topic("stream", 64)?)?
+    defer bloodoryx.Subscriber.close(move stream)
+    let bell = bloodoryx.Listener.new(door()?)?
+    defer bloodoryx.Listener.close(move bell)
+    let server = bloodoryx.Server.new(bloodoryx.Rpc.open_or_create(ROOT, "double", bloodoryx.RpcConfig {})?)?
+    defer bloodoryx.Server.close(move server)
+    let set = bloodoryx.WaitSet.new()
+    defer bloodoryx.WaitSet.close(move set)
+    let tick = bloodoryx.Timer.new(std.time.millis(10))
+    std.sys.Stdio.write_out("ready\n")?
+    let start = std.perf.now_ns()
+    let samples = 0u64
+    let events = 0u64
+    let requests = 0u64
+    let ticks = 0u64
+    let sleeps = 0u64
+    let first = 0u64
+    while samples < n || events < n || requests < n {
+        let _ = stream.watch(mut set)?
+        let _ = bell.watch(mut set)?
+        let _ = server.watch(mut set)?
+        let _ = tick.watch(mut set)
+        let woke = set.wait(.Some(std.time.seconds(20)))?
+        assert woke
+        sleeps += 1
+        while stream.receive()? is .Some(x) {
+            samples += 1
+            // `pub` numbers its samples. A hub can join while it's running.
+            let v = stream.read_u64(x, 0)
+            if samples == 1 { first = v }
+            let ok = v == first + samples - 1
+            stream.release(move x)
+            assert ok
+        }
+        while bell.next() is .Some(e) { events += e.times }
+        while server.receive()? is .Some(q) {
+            if server.draft() is .Some(d) {
+                server.write_u64(d, 0, server.read_u64(q, 0) * 2)
+                let _ = server.reply(move q, move d)?
+                requests += 1
+            } else { server.drop_request(move q) }
+        }
+        ticks += tick.due()
+    }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.write_out("$samples samples, $events events, $requests requests, $ticks ticks in $ms ms, $sleeps waits\n")?
+    std.sys.Clock.sleep(std.time.millis(50))
+}
+
+priv fn door() -> bloodoryx.EventService needs { std.sys.Fs } fails { bloodoryx.Error } {
+    bloodoryx.EventService.open_or_create(ROOT, "door", bloodoryx.EventConfig {})?
+}
+
+pub fn main() -> u8 fails { bloodoryx.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let n = if a.len() > 1 { std.num.parse_u64(a[1])? } else { 100_000u64 }
+        let bytes = if a.len() > 2 { std.num.parse_u64(a[2])? } else { 64u64 }
+        match a[0] {
+            "ping" => ping(n, bytes, false)?,
+            "pong" => { let _ = echo("pong", "ping", n, bytes, false, false)? }
+            "napping" => ping(n, bytes, true)?,
+            "ponging" => { let _ = echo("pong", "ping", n, bytes, false, true)? }
+            "typing" => echo_scan("scan", "scan-back", n, bytes, true)?,
+            "typed" => echo_scan("scan-back", "scan", n, bytes, false)?,
+            "pub" => {
+                let p = bloodoryx.Publisher.new(topic("stream", bytes)?)?
+                defer bloodoryx.Publisher.close(move p)
+                for i in 1..n + 1 { while send(mut p, i, bytes - 8)? == 0 {} }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            "sub" => {
+                let s = bloodoryx.Subscriber.new(topic("stream", bytes)?)?
+                defer bloodoryx.Subscriber.close(move s)
+                for i in 1..n + 1 { let v = next(mut s, bytes - 8, true)?; assert v == i }
+                std.sys.Stdio.write_out("got $n samples in order\n")?
+            }
+            "raise" => {
+                let k = bloodoryx.Notifier.new(door()?)?
+                defer bloodoryx.Notifier.close(move k)
+                for i in 0..n { let _ = k.notify(i % 32)? }
+            }
+            // Counts events until it has COUNT of them.
+            "hear" => {
+                let l = bloodoryx.Listener.new(door()?)?
+                defer bloodoryx.Listener.close(move l)
+                std.sys.Stdio.write_out("listening\n")?
+                let seen = 0u64
+                while seen < n { if l.wait(.Some(std.time.seconds(20)))? is .Some(e) { seen += e.times } else { break } }
+                std.sys.Stdio.write_out("heard $seen events\n")?
+            }
+            "call" => call(n)?,
+            "serve" => serve(n)?,
+            "hub" => hub(n)?,
+            // Takes one sample and keeps it, asleep, to be killed by a crash test.
+            "hold" => {
+                let s = bloodoryx.Subscriber.new(topic("stream", bytes)?)?
+                defer bloodoryx.Subscriber.close(move s)
+                let _ = s.wait(.None)?
+                if s.receive()? is .Some(x) {
+                    std.sys.Stdio.eprintln("holding")
+                    std.sys.Clock.sleep(std.time.seconds(60))
+                    s.release(move x)
+                }
+            }
+            "list" => {
+                for s in bloodoryx.discover(ROOT)? {
+                    std.sys.Stdio.write_out("${s.name}: ${s.senders} senders, ${s.receivers} receivers, ${s.kind}\n")?
+                }
+            }
+            "clean" => std.sys.Stdio.write_out("deleted ${bloodoryx.clean(ROOT)?} registries\n")?,
+            _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+        }
+    }
+    0
+}
