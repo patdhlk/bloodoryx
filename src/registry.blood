@@ -41,6 +41,10 @@ pub enum Error {
     WrongType,
     /// The event's number isn't below the service's `events`.
     BadEvent,
+    /// The key isn't below the blackboard's `keys`, or this writer doesn't have it.
+    BadKey,
+    /// Another writer has the key.
+    KeyTaken { key: u64 },
     /// The ports of a [[WaitSet]] aren't all in the same root directory.
     OtherRoot,
     /// Nothing was watched since the last wait, and there is no timeout, so it would never end.
@@ -55,13 +59,14 @@ fn io(e: std.sys.IoError) -> Error { .Io(e.clone()) }
 
 /// What a service is for. It's part of the file name, so each kind has its own names.
 @derive(Copy, Eq)
-enum Kind { Topic, Event, Requests, Responses }
+enum Kind { Topic, Event, Requests, Responses, Board }
 
 fn Kind.tag(k: Kind) -> str {
-    match k { .Topic => "topic", .Event => "event", .Requests => "req", .Responses => "res" }
+    match k { .Topic => "topic", .Event => "event", .Requests => "req", .Responses => "res", .Board => "board" }
 }
 
-/// Senders are publishers and notifiers. Receivers are subscribers and listeners.
+/// Senders are publishers and notifiers, and the writers of keys. Receivers are subscribers,
+/// listeners and readers.
 @derive(Copy, Eq)
 enum Side { Sender, Receiver }
 
@@ -214,15 +219,20 @@ linear struct Claim { slot: u64, epoch: u64, lock: std.sys.Fs.Lock }
 fn Registry.claim(r: Registry, side: Side) -> Claim needs { std.sys.Fs } fails { Error } {
     r.reap()?
     for slot in 0..r.count(side) {
-        if r.epoch(side, slot) != 0 { continue }
-        let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
-        if move got is .Some(lock) {
-            let epoch = r.seg.load(EPOCH_AT) + 1
-            r.seg.store(EPOCH_AT, epoch)
-            return Claim { slot, epoch, lock: move lock }
-        }
+        if move (r.claim_slot(side, slot)?) is .Some(claim) { return move claim }
     }
     fail .TooManyPorts
+}
+
+/// Claims one slot, or answers `None` if a port has it. The caller holds the guard and has
+/// called `reap`.
+fn Registry.claim_slot(r: Registry, side: Side, slot: u64) -> Option<Claim> needs { std.sys.Fs } fails { Error } {
+    if r.epoch(side, slot) != 0 { return .None }
+    let got = std.sys.Fs.try_lock_path(port_path(r.base, side, slot)) catch { e => fail io(e) }
+    let .Some(lock) = move got else { return .None }
+    let epoch = r.seg.load(EPOCH_AT) + 1
+    r.seg.store(EPOCH_AT, epoch)
+    .Some(Claim { slot, epoch, lock: move lock })
 }
 
 /// Deletes a service that no process has open, and answers whether it did. The caller holds the

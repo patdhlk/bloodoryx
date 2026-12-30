@@ -6,21 +6,22 @@ pub enum ServiceKind {
     Topic { config: TopicConfig },
     Event { config: EventConfig },
     Rpc { config: RpcConfig },
+    Blackboard { config: BlackboardConfig },
 }
 
 @derive(Eq, Show)
 pub struct ServiceInfo {
     name: str,
     kind: ServiceKind,
-    /// Live publishers, notifiers or clients.
+    /// Live publishers, notifiers or clients. For a blackboard, the keys that have a writer.
     senders: u64,
-    /// Live subscribers, listeners or servers.
+    /// Live subscribers, listeners, servers or readers.
     receivers: u64,
 }
 
 /// A registry file's kind and the name of its service. `None` for any other file.
 priv fn parse(file: str) -> Option<(Kind, str)> {
-    for kind in [Kind.Topic, Kind.Event, Kind.Requests, Kind.Responses] {
+    for kind in [Kind.Topic, Kind.Event, Kind.Requests, Kind.Responses, Kind.Board] {
         let prefix = "bloodoryx_${kind.tag()}_"
         if !file.starts_with(prefix) { continue }
         let bytes = std.enc.hex_decode_vec(file[prefix.len()..file.len()]) ?? []
@@ -60,6 +61,7 @@ pub fn discover(root: str) -> Vec<ServiceInfo> needs { std.sys.Fs } fails { Erro
         let what: ServiceKind = match kind {
             .Topic => .Topic(TopicConfig.from_settings(w)),
             .Event => .Event(EventConfig.from_settings(w)),
+            .Board => .Blackboard(BlackboardConfig.from_settings(w)),
             .Requests | .Responses => {
                 let .Some(res) = look(root, .Responses, name)? else { continue }
                 .Rpc(RpcConfig.from_topics(TopicConfig.from_settings(w), TopicConfig.from_settings(res.shape.settings)))

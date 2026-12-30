@@ -1,0 +1,201 @@
+/// A blackboard: shared state with the latest value of each key, such as a robot's pose or its
+/// configuration. One writer for each key, and any number of reads at any time.
+///
+/// Each key has room for two values, and counts its writes. Write `n` goes to buffer `n % 2`, so
+/// the last complete value stays untouched meanwhile. The writer first stores `n` to `begun`,
+/// then the value, and then `n` to `done`. A reader copies the value of write `done`, and then
+/// looks at `begun`: only write `done + 2` or a later one can have changed the copied buffer.
+///
+/// So a reader never waits for a writer, not even for one that died in the middle of a write. It
+/// copies again only if the writer finished one write and began another in the meantime.
+namespace bloodoryx
+
+@derive(Copy, Eq, Show)
+pub struct BlackboardConfig {
+    /// Keys are numbered from 0 up to, but not including, this.
+    keys: u64 = 32,
+    /// The most that a value can need, a multiple of 8. See [[payload_bytes_for]].
+    payload_bytes: u64 = 64,
+    max_readers: u64 = 8,
+    /// Your number for what the values mean. See [[TopicConfig]].
+    format: u64 = 0,
+}
+
+pub linear struct Blackboard { pub config: BlackboardConfig, priv reg: Registry }
+
+// Layout of a key: a line with the two counts, and then the two buffers. A buffer has the
+// value's length in bytes, and then the value.
+priv const DONE_AT: u64 = 0
+priv const BEGUN_AT: u64 = 8
+
+priv fn BlackboardConfig.buffer_bytes(c: BlackboardConfig) -> u64 { round_up(c.payload_bytes, LINE) }
+priv fn BlackboardConfig.key_bytes(c: BlackboardConfig) -> u64 { LINE + 2 * c.buffer_bytes() }
+
+fn BlackboardConfig.settings(c: BlackboardConfig) -> [u64; 8] {
+    [c.payload_bytes, c.keys, c.max_readers, c.format, 0, 0, 0, 0]
+}
+fn BlackboardConfig.from_settings(w: [u64; 8]) -> BlackboardConfig {
+    BlackboardConfig { payload_bytes: w[0], keys: w[1], max_readers: w[2], format: w[3] }
+}
+
+/// Opens the blackboard `name` in directory `root`, creating it if needed. Its values stay when
+/// all programs have closed it, until [[clean]] deletes it.
+pub fn Blackboard.open_or_create(root: str, name: str, config: BlackboardConfig) -> Blackboard
+    needs { std.sys.Fs } fails { Error } {
+    if !payload_ok(config.payload_bytes) || !in_limit(config.keys) || !in_limit(config.max_readers) { fail .BadConfig }
+    // The slot of a sender is the number of its key, so a key can't have two writers.
+    let shape = Shape {
+        settings: config.settings(), senders: config.keys, receivers: config.max_readers,
+        extra: config.keys * config.key_bytes(),
+    }
+    let reg = Registry.open(root, .Board, name, shape)?
+    Blackboard { config, reg: move reg }
+}
+
+pub fn Blackboard.close(move b: Blackboard) needs { std.sys.Fs } {
+    let Blackboard { reg, .. } = move b
+    Registry.close(move reg)
+}
+
+priv fn Blackboard.key_at(b: Blackboard, key: u64) -> u64 { extra_at(b.reg.shape) + key * b.config.key_bytes() }
+priv fn Blackboard.buffer_at(b: Blackboard, key: u64, write: u64) -> u64 {
+    b.key_at(key) + LINE + write % 2 * b.config.buffer_bytes()
+}
+
+pub linear struct Writer {
+    priv board: Blackboard,
+    /// The keys that this writer has, and the lock of each.
+    priv keys: Vec<u64>,
+    priv locks: Vec<std.sys.Fs.Lock>,
+}
+
+/// Connects the only writer of `keys`. It takes over `board` and closes it with the port. Fails
+/// with `KeyTaken` if one of the keys has a live writer.
+pub fn Writer.new(move board: Blackboard, keys: [u64]) -> Writer needs { std.sys.Fs } fails { Error } {
+    let w = Writer { board: move board, keys: [], locks: Vec.new_linear<std.sys.Fs.Lock>() }
+    errdefer Writer.close(move w)
+    let guard = w.board.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    w.board.reg.reap()?
+    for key in keys {
+        if key >= w.board.config.keys { fail .BadKey }
+        let .Some(claim) = w.board.reg.claim_slot(.Sender, key)? else { fail .KeyTaken { key } }
+        let Claim { epoch, lock, .. } = move claim
+        w.board.reg.set_epoch(.Sender, key, epoch)
+        w.keys.push(key)
+        w.locks.push_linear(move lock)
+    }
+    move w
+}
+
+/// Writes a value. Readers get the old one until the new one is complete.
+pub fn Writer.write<T: bind.Pack>(mut w: Writer, key: u64, value: T) fails { Error } { w.store(key, encode(value))? }
+
+/// Writes numbers straight into shared memory, without packing them. They need 8 bytes each, and
+/// 8 bytes more for their count.
+pub fn Writer.write_u64s(mut w: Writer, key: u64, values: [u64]) fails { Error } {
+    let needed = 8 + values.len * 8
+    let at = w.begin(key, needed)?
+    w.board.reg.seg.store(at, needed - 8)
+    for i in 0..values.len { w.board.reg.seg.store(at + 8 + i * 8, values[i]) }
+    w.finish(key)
+}
+
+priv fn Writer.store(mut w: Writer, key: u64, bytes: Vec<u8>) fails { Error } {
+    let at = w.begin(key, bytes.len())?
+    w.board.reg.seg.store_bytes(at, bytes)
+    w.finish(key)
+}
+
+/// Begins a write, and answers where its buffer is. If the last writer died during a write, this
+/// is the same write again.
+fn Writer.begin(mut w: Writer, key: u64, needed: u64) -> u64 fails { Error } {
+    if !w.keys.contains(key) { fail .BadKey }
+    let limit = w.board.config.payload_bytes
+    if needed > limit { fail .TooLarge { needed, limit } }
+    let at = w.board.key_at(key)
+    let n = w.board.reg.seg.load(at + DONE_AT) + 1
+    w.board.reg.seg.store(at + BEGUN_AT, n)
+    // No reader may see a part of this write without seeing that it has begun.
+    w.board.reg.seg.pin.fence_seq_cst()
+    w.board.buffer_at(key, n)
+}
+
+/// Makes the write that has begun the latest value.
+fn Writer.finish(mut w: Writer, key: u64) {
+    let at = w.board.key_at(key)
+    w.board.reg.seg.store(at + DONE_AT, w.board.reg.seg.load(at + BEGUN_AT))
+}
+
+/// Whether the last write of `key` began but never ended, because its writer died.
+fn Writer.was_cut_off(w: Writer, key: u64) -> bool {
+    let at = w.board.key_at(key)
+    w.board.reg.seg.load(at + BEGUN_AT) != w.board.reg.seg.load(at + DONE_AT)
+}
+
+/// Disconnects. The values stay, and another writer can take over the keys.
+pub fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { board, keys, locks } = move w
+    for key in keys { board.reg.vacate(.Sender, key) }
+    locks.drain_with() { move lock => std.sys.Fs.Lock.release(move lock) }
+    Blackboard.close(move board)
+}
+
+pub linear struct Reader { priv board: Blackboard, priv lock: std.sys.Fs.Lock, priv slot: u64 }
+
+/// Connects a reader. It takes over `board` and closes it with the port.
+pub fn Reader.new(move board: Blackboard) -> Reader needs { std.sys.Fs } fails { Error } {
+    errdefer Blackboard.close(move board)
+    let guard = board.reg.guard()?
+    defer std.sys.Fs.Lock.release(move guard)
+    let Claim { slot, epoch, lock } = board.reg.claim(.Receiver)?
+    board.reg.set_epoch(.Receiver, slot, epoch)
+    Reader { board: move board, lock: move lock, slot }
+}
+
+/// How often `key` was written. It's 0 before the first write. Compare it with an earlier answer
+/// to see whether there is a new value.
+pub fn Reader.writes(r: Reader, key: u64) -> u64 fails { Error } {
+    if key >= r.board.config.keys { fail .BadKey }
+    r.board.reg.seg.load(r.board.key_at(key) + DONE_AT)
+}
+
+/// The latest value of `key`, or `None` before the first write. It never waits.
+pub fn Reader.read<T: bind.Pack>(r: Reader, key: u64) -> Option<T> fails { Error } {
+    let .Some(bytes) = r.latest(key)? else { return .None }
+    .Some(unpack<T>(bytes)?)
+}
+
+/// The latest numbers from [[Writer.write_u64s]], all from the same write.
+pub fn Reader.read_u64s(r: Reader, key: u64) -> Option<Vec<u64>> fails { Error } {
+    let .Some(bytes) = r.latest(key)? else { return .None }
+    if bytes.len() % 8 != 0 { fail .WrongType }
+    .Some([std.bytes.load_u64_le(bytes, i * 8) for i in 0..bytes.len() / 8])
+}
+
+priv fn Reader.latest(r: Reader, key: u64) -> Option<Vec<u8>> fails { Error } {
+    while true {
+        let n = r.writes(key)?
+        if n == 0 { return .None }
+        if r.copy_of(key, n) is .Some(bytes) { return .Some(bytes) }
+    }
+    .None
+}
+
+/// Copies the value of write `n`, or answers `None` if a later write may have changed it.
+fn Reader.copy_of(r: Reader, key: u64, n: u64) -> Option<Vec<u8>> {
+    let at = r.board.buffer_at(key, n)
+    // The length can already be from a later write. It's only trusted after the check below.
+    let len = std.num.min(r.board.reg.seg.load(at), r.board.config.payload_bytes - 8)
+    let bytes = r.board.reg.seg.load_bytes(at + 8, len)
+    r.board.reg.seg.pin.fence_seq_cst()
+    if r.board.reg.seg.load(r.board.key_at(key) + BEGUN_AT) > n + 1 { return .None }
+    .Some(bytes)
+}
+
+pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
+    let Reader { board, lock, slot } = move r
+    board.reg.vacate(.Receiver, slot)
+    std.sys.Fs.Lock.release(move lock)
+    Blackboard.close(move board)
+}

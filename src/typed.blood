@@ -24,8 +24,12 @@ fn encode<T: bind.Pack>(value: T) -> Vec<u8> {
 fn decode<T: bind.Pack>(seg: Segment, at: u64, limit: u64) -> T fails { Error } {
     let n = seg.load(at)
     if limit < 8 || n > limit - 8 { fail .WrongType }
-    let bytes = seg.load_bytes(at + 8, n)
-    let r = bind.reader_with_limit(bytes, n) catch { bind.TooLarge { .. } => fail .WrongType }
+    unpack<T>(seg.load_bytes(at + 8, n))?
+}
+
+/// The value that packs to exactly `bytes`.
+fn unpack<T: bind.Pack>(bytes: Vec<u8>) -> T fails { Error } {
+    let r = bind.reader_with_limit(bytes, bytes.len()) catch { bind.TooLarge { .. } => fail .WrongType }
     let v: T = bind.Pack.unpack(bytes, mut r) catch { Malformed { .. } => fail .WrongType }
     bind.finished(bytes, r) catch { Malformed { .. } => fail .WrongType }
     v

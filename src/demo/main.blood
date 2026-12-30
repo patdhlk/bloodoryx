@@ -3,7 +3,7 @@ namespace bloodoryx.demo
 
 /// macOS has no `/dev/shm`.
 priv const ROOT: str = match std.os.target() { .MacOs => "/tmp", _ => "/dev/shm" }
-priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
+priv const USAGE: str = "usage: bx ROLE [COUNT] [PAYLOAD_BYTES]\n  ping + pong      latency while polling\n  napping + ponging  latency while sleeping\n  typing + typed   latency of whole values, with a text and a list\n  pub + sub        a stream of samples\n  raise + hear     events\n  call + serve     request-response\n  set + get        a blackboard, with checks that no value is torn\n  hub              all of these at once, with pub, raise and call\n  list | clean     services"
 
 priv fn topic(name: str, bytes: u64) -> bloodoryx.Topic needs { std.sys.Fs } fails { bloodoryx.Error } {
     bloodoryx.Topic.open_or_create(ROOT, name, bloodoryx.TopicConfig { payload_bytes: bytes })?
@@ -188,6 +188,48 @@ priv fn hub(n: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoEr
     std.sys.Clock.sleep(std.time.millis(50))
 }
 
+priv fn state(bytes: u64) -> bloodoryx.Blackboard needs { std.sys.Fs } fails { bloodoryx.Error } {
+    bloodoryx.Blackboard.open_or_create(ROOT, "state", bloodoryx.BlackboardConfig { keys: 1, payload_bytes: bytes })?
+}
+
+/// Writes `n` values to a blackboard. Each has its own number in every place, and goes on from
+/// the last one, so that `get` can check them even if this process was killed and started again.
+priv fn set(n: u64, bytes: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let r = bloodoryx.Reader.new(state(bytes)?)?
+    defer bloodoryx.Reader.close(move r)
+    let w = bloodoryx.Writer.new(state(bytes)?, [0])?
+    defer bloodoryx.Writer.close(move w)
+    if w.was_cut_off(0) { std.sys.Stdio.write_out("the last writer died during a write\n")? }
+    let first = r.writes(0)? + 1
+    for i in first..first + n {
+        let value: Vec<u64> = Vec.filled(bytes / 8 - 1, i)
+        w.write_u64s(0, value)?
+    }
+}
+
+/// Reads a blackboard until it has seen write `n`, and checks every value.
+priv fn get(n: u64, bytes: u64) needs { std.sys.Host } fails { bloodoryx.Error, std.sys.IoError } {
+    let r = bloodoryx.Reader.new(state(bytes)?)?
+    defer bloodoryx.Reader.close(move r)
+    let last = 0u64
+    let reads = 0u64
+    let changes = 0u64
+    let start = std.perf.now_ns()
+    while last < n && std.perf.now_ns() - start < 60_000_000_000 {
+        let least = r.writes(0)?
+        let .Some(v) = r.read_u64s(0)? else { continue }
+        let most = r.writes(0)?
+        assert v.len() == bytes / 8 - 1
+        for x in v { assert x == v[0] }
+        assert v[0] >= least && v[0] <= most && v[0] >= last
+        if v[0] != last { changes += 1 }
+        last = v[0]
+        reads += 1
+    }
+    assert last >= n
+    std.sys.Stdio.write_out("$reads reads saw $changes of $last values, none torn\n")?
+}
+
 priv fn door() -> bloodoryx.EventService needs { std.sys.Fs } fails { bloodoryx.Error } {
     bloodoryx.EventService.open_or_create(ROOT, "door", bloodoryx.EventConfig {})?
 }
@@ -233,6 +275,8 @@ pub fn main() -> u8 fails { bloodoryx.Error, std.sys.IoError, std.Malformed, std
             }
             "call" => call(n)?,
             "serve" => serve(n)?,
+            "set" => set(n, bytes)?,
+            "get" => get(n, bytes)?,
             "hub" => hub(n)?,
             // Takes one sample and keeps it, asleep, to be killed by a crash test.
             "hold" => {

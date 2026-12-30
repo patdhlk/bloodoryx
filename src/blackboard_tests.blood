@@ -1,0 +1,151 @@
+namespace bloodoryx
+
+@derive(Eq, Show, bind.Pack)
+priv struct Settings { name: str, gains: Vec<f64>, limit: Option<u32> }
+
+priv fn board(root: str) -> Blackboard needs { std.sys.Fs } fails { Error } {
+    Blackboard.open_or_create(root, "state", BlackboardConfig { keys: 4, payload_bytes: 128, max_readers: 2 })?
+}
+
+// Each of these connects and closes again.
+priv fn take_keys(root: str, keys: [u64]) needs { std.sys.Fs } fails { Error } { Writer.close(Writer.new(board(root)?, keys)?) }
+priv fn look_in(root: str) needs { std.sys.Fs } fails { Error } { Reader.close(Reader.new(board(root)?)?) }
+priv fn open_as(root: str, name: str, c: BlackboardConfig) needs { std.sys.Fs } fails { Error } {
+    Blackboard.close(Blackboard.open_or_create(root, name, c)?)
+}
+
+priv fn settings(i: u64) -> Settings {
+    Settings { name: "robot $i", gains: [i.to_f64(), 0.5], limit: if i % 2 == 0 { .Some(7) } else { .None } }
+}
+
+test "readers get the latest value of each key, also after the writer closed" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board") { root =>
+        let r = Reader.new(board(root)?)?
+        defer Reader.close(move r)
+        assert r.read<Settings>(0)? == .None && r.read_u64s(1)? == .None && r.writes(0)? == 0
+        {
+            let w = Writer.new(board(root)?, [0, 1])?
+            defer Writer.close(move w)
+            for i in 1..50u64 {
+                w.write(0, settings(i))?
+                w.write_u64s(1, [i, i * i])?
+                assert r.read<Settings>(0)? == .Some(settings(i))
+                assert r.read<Settings>(0)? == .Some(settings(i))
+                assert r.read_u64s(1)? == .Some([i, i * i])
+                assert r.writes(0)? == i
+            }
+            assert r.read<Settings>(2)? == .None
+        }
+        // A reader that comes later gets the values too.
+        let late = Reader.new(board(root)?)?
+        defer Reader.close(move late)
+        assert late.read<Settings>(0)? == .Some(settings(49)) && late.writes(0)? == 49
+    }? }
+}
+
+test "a key has one writer at a time" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board-one") { root =>
+        {
+            let a = Writer.new(board(root)?, [0, 1])?
+            defer Writer.close(move a)
+            assert (try take_keys(root, [2, 1])) is .Err(e) && e == .KeyTaken { key: 1 }
+            assert (try take_keys(root, [3, 3])) is .Err(e) && e == .KeyTaken { key: 3 }
+            assert (try take_keys(root, [4])) is .Err(e) && e == .BadKey
+            // Those that failed kept none of their keys.
+            let b = Writer.new(board(root)?, [2, 3])?
+            defer Writer.close(move b)
+            b.write_u64s(2, [5])?
+            assert (try b.write_u64s(0, [5])) is .Err(e) && e == .BadKey
+        }
+        // Closing gives the keys back.
+        let c = Writer.new(board(root)?, [1, 0])?
+        defer Writer.close(move c)
+        c.write_u64s(0, [6])?
+    }? }
+}
+
+test "wrong sizes, types, keys and settings are refused" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board-bad") { root =>
+        let w = Writer.new(board(root)?, [0, 1])?
+        defer Writer.close(move w)
+        let r = Reader.new(board(root)?)?
+        defer Reader.close(move r)
+        let most: Vec<u64> = Vec.filled(15, 9)
+        w.write_u64s(0, most)?
+        assert r.read_u64s(0)? == .Some(most.clone())
+        // What doesn't fit leaves the old value.
+        let more: Vec<u64> = Vec.filled(16, 1)
+        assert (try w.write_u64s(0, more)) is .Err(e) && e == .TooLarge { needed: 136, limit: 128 }
+        assert (try w.write(0, "x".repeat(200))) is .Err(e) && e is .TooLarge
+        assert r.read_u64s(0)? == .Some(most.clone()) && r.writes(0)? == 1
+        assert (try r.read<Settings>(0)) is .Err(e) && e == .WrongType
+        w.write(1, "abc")?
+        assert (try r.read_u64s(1)) is .Err(e) && e == .WrongType
+        assert (try r.read_u64s(4)) is .Err(e) && e == .BadKey
+        assert (try r.writes(4)) is .Err(e) && e == .BadKey
+        let second = Reader.new(board(root)?)?
+        defer Reader.close(move second)
+        assert (try look_in(root)) is .Err(e) && e == .TooManyPorts
+        for c in [BlackboardConfig { keys: 0 }, BlackboardConfig { payload_bytes: 12 }, BlackboardConfig { max_readers: 0 }] {
+            assert (try open_as(root, "bad", c)) is .Err(e) && e == .BadConfig
+        }
+        let other = BlackboardConfig { keys: 4, payload_bytes: 128, max_readers: 2, format: 1 }
+        assert (try open_as(root, "state", other)) is .Err(e) && e == .Incompatible
+    }? }
+}
+
+test "a write that never ends leaves the last value, and the next writer goes on" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board-dead") { root =>
+        let r = Reader.new(board(root)?)?
+        defer Reader.close(move r)
+        for round in 0..4u64 {
+            let w = Writer.new(board(root)?, [0])?
+            defer Writer.close(move w)
+            if round > 0 { assert r.read_u64s(0)? == .Some([round, round]) }
+            // Half of a write, as a process that is killed leaves it.
+            let at = w.begin(0, 24)?
+            w.board.reg.seg.store(at, 9999)
+            w.board.reg.seg.store(at + 8, 777)
+            assert r.writes(0)? == round && w.was_cut_off(0)
+            if round == 0 { assert r.read_u64s(0)? == .None } else { assert r.read_u64s(0)? == .Some([round, round]) }
+            w.write_u64s(0, [round + 1, round + 1])?
+            assert !w.was_cut_off(0)
+        }
+    }? }
+}
+
+test "a copy is thrown away only if its buffer may have changed" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board-lap") { root =>
+        let w = Writer.new(board(root)?, [0])?
+        defer Writer.close(move w)
+        let r = Reader.new(board(root)?)?
+        defer Reader.close(move r)
+        w.write_u64s(0, [1])?
+        assert r.copy_of(0, 1) is .Some
+        // Write 2 uses the other buffer, so write 1 stays valid.
+        let _ = w.begin(0, 16)?
+        assert r.copy_of(0, 1) is .Some
+        w.write_u64s(0, [2])?
+        assert r.copy_of(0, 1) is .Some && r.copy_of(0, 2) is .Some
+        // Write 3 uses the buffer of write 1.
+        let _ = w.begin(0, 16)?
+        assert r.copy_of(0, 1) is .None && r.copy_of(0, 2) is .Some
+    }? }
+}
+
+test "discovery and clean know blackboards" {
+    provide { std.sys.Host } { std.test.with_temp_dir("bx-board-find") { root =>
+        let config = BlackboardConfig { keys: 4, payload_bytes: 128, max_readers: 2 }
+        {
+            let w = Writer.new(board(root)?, [0, 2, 3])?
+            defer Writer.close(move w)
+            w.write_u64s(0, [1])?
+            assert discover(root)? == [ServiceInfo { name: "state", kind: .Blackboard(config), senders: 3, receivers: 0 }]
+            assert clean(root)? == 0
+        }
+        assert clean(root)? == 1 && discover(root)?.is_empty()
+        let r = Reader.new(board(root)?)?
+        defer Reader.close(move r)
+        assert r.read_u64s(0)? == .None
+    }? }
+}
